@@ -1134,10 +1134,531 @@ try {
     }
 
     // ============================================================================
-    // 2. Audio-Only & Screen Blank Mode (NLnet Privacy & Bandwidth Shield)
+    // 2. Audio-Only Mode, Live Audio Studio (EQ + %300 Boost) & A-B Repeat Loop
     // ============================================================================
     var isAudioOnlyMode = false;
     var wakeLockSentinel = null;
+    var AUDIO_STUDIO_STORAGE_KEY = 'yaktube_audio_studio_v1';
+    var AUDIO_PRESETS = {
+      normal: { label: 'Normal', gain: 100, bass: 0, voice: 0, treble: 0, limiter: false, night: false },
+      voice: { label: 'Konuşma Netliği', gain: 160, bass: -3, voice: 6.5, treble: 2, limiter: true, night: false },
+      boost: { label: 'Süper Ses (%250)', gain: 250, bass: 1, voice: 3, treble: 1.5, limiter: true, night: false },
+      bass: { label: 'Bas & Müzik', gain: 125, bass: 7.5, voice: 0, treble: 3, limiter: true, night: false },
+      night: { label: 'Gece Dengeleyici', gain: 150, bass: -2, voice: 3.5, treble: -1, limiter: true, night: true }
+    };
+
+    function loadAudioStudioSettings() {
+      var def = Object.assign({ preset: 'normal' }, AUDIO_PRESETS.normal);
+      try {
+        var raw = localStorage.getItem(AUDIO_STUDIO_STORAGE_KEY);
+        if (!raw) return def;
+        var parsed = JSON.parse(raw);
+        return Object.assign(def, parsed || {});
+      } catch (e) {
+        return def;
+      }
+    }
+
+    function saveAudioStudioSettings(cfg) {
+      try {
+        localStorage.setItem(AUDIO_STUDIO_STORAGE_KEY, JSON.stringify(cfg));
+      } catch (e) {}
+    }
+
+    function isNonDefaultAudioConfig(cfg) {
+      if (!cfg) return false;
+      return (
+        Number(cfg.gain || 100) !== 100 ||
+        Number(cfg.bass || 0) !== 0 ||
+        Number(cfg.voice || 0) !== 0 ||
+        Number(cfg.treble || 0) !== 0 ||
+        Boolean(cfg.limiter) ||
+        Boolean(cfg.night)
+      );
+    }
+
+    var videoAudioGraphs = typeof WeakMap === 'function' ? new WeakMap() : null;
+    var activeSpectrumRaf = null;
+    var abLoopState = { a: null, b: null, active: false };
+
+    function isVideoOriginSafeForWebAudio(video) {
+      if (!video) return false;
+      var src = String(video.currentSrc || video.src || '').trim();
+      if (!src || src.startsWith('blob:') || src.startsWith('/') || src.startsWith(window.location.origin)) {
+        return true;
+      }
+      return video.crossOrigin === 'anonymous' || video.crossOrigin === 'use-credentials';
+    }
+
+    function ensureAudioGraph(video) {
+      if (!video || !videoAudioGraphs) return { supported: false, reason: 'unsupported' };
+      var existing = videoAudioGraphs.get(video);
+      if (existing) {
+        if (existing.ctx && existing.ctx.state === 'suspended') {
+          existing.ctx.resume().catch(function () {});
+        }
+        return existing;
+      }
+      if (!isVideoOriginSafeForWebAudio(video)) {
+        return { supported: false, reason: 'cross-origin' };
+      }
+      var AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return { supported: false, reason: 'no-webaudio' };
+      try {
+        var ctx = new AudioCtx();
+        var source = ctx.createMediaElementSource(video);
+        var bassFilter = ctx.createBiquadFilter();
+        bassFilter.type = 'lowshelf';
+        bassFilter.frequency.value = 110;
+
+        var voiceFilter = ctx.createBiquadFilter();
+        voiceFilter.type = 'peaking';
+        voiceFilter.frequency.value = 2200;
+        voiceFilter.Q.value = 1.1;
+
+        var trebleFilter = ctx.createBiquadFilter();
+        trebleFilter.type = 'highshelf';
+        trebleFilter.frequency.value = 7500;
+
+        var gainNode = ctx.createGain();
+        var compressor = ctx.createDynamicsCompressor();
+        var analyser = ctx.createAnalyser();
+        analyser.fftSize = 64;
+        analyser.smoothingTimeConstant = 0.78;
+
+        source.connect(bassFilter);
+        bassFilter.connect(voiceFilter);
+        voiceFilter.connect(trebleFilter);
+        trebleFilter.connect(gainNode);
+        gainNode.connect(compressor);
+        compressor.connect(analyser);
+        analyser.connect(ctx.destination);
+
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(function () {});
+        }
+
+        var graph = {
+          supported: true,
+          ctx: ctx,
+          source: source,
+          bassFilter: bassFilter,
+          voiceFilter: voiceFilter,
+          trebleFilter: trebleFilter,
+          gainNode: gainNode,
+          compressor: compressor,
+          analyser: analyser
+        };
+        videoAudioGraphs.set(video, graph);
+        return graph;
+      } catch (err) {
+        return { supported: false, reason: err && err.message ? err.message : 'error' };
+      }
+    }
+
+    function applyAudioStudioSettings(video, optionalCfg, forceCreate) {
+      var cfg = optionalCfg || loadAudioStudioSettings();
+      if (!video) return { supported: false, reason: 'no-video' };
+      var needsGraph = forceCreate || isNonDefaultAudioConfig(cfg) || (videoAudioGraphs && videoAudioGraphs.has(video));
+      if (!needsGraph) return { supported: true, bypassed: true };
+      var graph = ensureAudioGraph(video);
+      if (!graph || !graph.supported) return graph || { supported: false };
+
+      try {
+        var gainPct = Math.max(50, Math.min(300, Number(cfg.gain || 100)));
+        graph.gainNode.gain.setTargetAtTime(gainPct / 100, graph.ctx.currentTime, 0.02);
+        graph.bassFilter.gain.setTargetAtTime(Number(cfg.bass || 0), graph.ctx.currentTime, 0.02);
+        graph.voiceFilter.gain.setTargetAtTime(Number(cfg.voice || 0), graph.ctx.currentTime, 0.02);
+        graph.trebleFilter.gain.setTargetAtTime(Number(cfg.treble || 0), graph.ctx.currentTime, 0.02);
+
+        if (cfg.night) {
+          graph.compressor.threshold.setTargetAtTime(-20, graph.ctx.currentTime, 0.02);
+          graph.compressor.knee.setTargetAtTime(12, graph.ctx.currentTime, 0.02);
+          graph.compressor.ratio.setTargetAtTime(14, graph.ctx.currentTime, 0.02);
+        } else if (cfg.limiter || gainPct > 105) {
+          graph.compressor.threshold.setTargetAtTime(-3, graph.ctx.currentTime, 0.02);
+          graph.compressor.knee.setTargetAtTime(6, graph.ctx.currentTime, 0.02);
+          graph.compressor.ratio.setTargetAtTime(12, graph.ctx.currentTime, 0.02);
+        } else {
+          graph.compressor.threshold.setTargetAtTime(0, graph.ctx.currentTime, 0.02);
+          graph.compressor.ratio.setTargetAtTime(1, graph.ctx.currentTime, 0.02);
+        }
+      } catch (e) {}
+
+      var studioBarBtn = document.getElementById('yaktube-bar-studio-btn');
+      if (studioBarBtn) {
+        studioBarBtn.classList.toggle('active', isNonDefaultAudioConfig(cfg));
+      }
+      return graph;
+    }
+
+    function stopSpectrumLoop() {
+      if (activeSpectrumRaf) {
+        cancelAnimationFrame(activeSpectrumRaf);
+        activeSpectrumRaf = null;
+      }
+    }
+
+    function startSpectrumLoop(canvas, video) {
+      stopSpectrumLoop();
+      if (!canvas || !video) return;
+      var ctx2d = canvas.getContext('2d');
+      if (!ctx2d) return;
+      var graph = applyAudioStudioSettings(video, loadAudioStudioSettings(), isVideoOriginSafeForWebAudio(video));
+      var analyser = graph && graph.supported ? graph.analyser : null;
+      var bins = analyser ? new Uint8Array(analyser.frequencyBinCount) : new Uint8Array(24);
+      var phase = 0;
+
+      function drawFrame() {
+        if (!document.body.contains(canvas)) {
+          activeSpectrumRaf = null;
+          return;
+        }
+        var w = canvas.width;
+        var h = canvas.height;
+        ctx2d.clearRect(0, 0, w, h);
+
+        if (document.hidden || video.paused) {
+          ctx2d.fillStyle = 'rgba(255, 143, 55, 0.28)';
+          var idleCount = 24;
+          var idleW = (w - (idleCount - 1) * 4) / idleCount;
+          for (var k = 0; k < idleCount; k++) {
+            ctx2d.fillRect(k * (idleW + 4), h - 4, idleW, 4);
+          }
+          activeSpectrumRaf = requestAnimationFrame(drawFrame);
+          return;
+        }
+
+        if (analyser) {
+          analyser.getByteFrequencyData(bins);
+        } else {
+          phase += 0.14;
+          for (var m = 0; m < bins.length; m++) {
+            bins[m] = Math.floor(70 + 110 * Math.abs(Math.sin(phase + m * 0.45)));
+          }
+        }
+
+        var count = Math.min(24, bins.length);
+        var gap = 4;
+        var barW = Math.max(4, (w - (count - 1) * gap) / count);
+        var grad = ctx2d.createLinearGradient(0, h, 0, 0);
+        grad.addColorStop(0, '#ea580c');
+        grad.addColorStop(0.6, '#ff8f37');
+        grad.addColorStop(1, '#fde047');
+        ctx2d.fillStyle = grad;
+
+        for (var i = 0; i < count; i++) {
+          var v = bins[i] / 255;
+          var barH = Math.max(4, Math.round(v * (h - 6)));
+          var x = i * (barW + gap);
+          var y = h - barH;
+          if (typeof ctx2d.roundRect === 'function') {
+            ctx2d.beginPath();
+            ctx2d.roundRect(x, y, barW, barH, 3);
+            ctx2d.fill();
+          } else {
+            ctx2d.fillRect(x, y, barW, barH);
+          }
+        }
+        activeSpectrumRaf = requestAnimationFrame(drawFrame);
+      }
+
+      activeSpectrumRaf = requestAnimationFrame(drawFrame);
+    }
+
+    function openAudioStudioModal() {
+      var existing = document.getElementById('yaktube-audio-studio-modal');
+      if (existing) {
+        stopSpectrumLoop();
+        existing.remove();
+        restoreFocusAfterModal();
+        announce('Canlı Ses Stüdyosu kapatıldı.');
+        return;
+      }
+
+      var video = getVideoElement();
+      if (!video) {
+        announce('Ses Stüdyosu için aktif bir video bulunamadı.');
+        showQuickToast('⚠️ Aktif video bulunamadı');
+        return;
+      }
+
+      recordFocusBeforeModal();
+      var cfg = loadAudioStudioSettings();
+      var graphResult = applyAudioStudioSettings(video, cfg, isVideoOriginSafeForWebAudio(video));
+      var dspSupported = Boolean(graphResult && graphResult.supported);
+
+      var modal = document.createElement('div');
+      modal.id = 'yaktube-audio-studio-modal';
+      modal.className = 'yaktube-feature-modal-backdrop';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-labelledby', 'yaktube-studio-title');
+
+      var presetsHtml = Object.keys(AUDIO_PRESETS)
+        .map(function (key) {
+          var p = AUDIO_PRESETS[key];
+          var isAct = cfg.preset === key;
+          return (
+            '<button type="button" class="yaktube-studio-preset-btn ' +
+            (isAct ? 'active' : '') +
+            '" data-preset="' +
+            key +
+            '" aria-pressed="' +
+            (isAct ? 'true' : 'false') +
+            '">' +
+            p.label +
+            '</button>'
+          );
+        })
+        .join('');
+
+      modal.innerHTML =
+        '<div class="yaktube-feature-modal yaktube-studio-modal">' +
+        '<div class="yaktube-feature-modal-header">' +
+        '<h3 id="yaktube-studio-title">🎛️ Canlı Ses Stüdyosu (EQ &amp; %300 Güçlendirme)</h3>' +
+        '<button type="button" id="yaktube-studio-close" class="yaktube-voice-modal-close-btn" aria-label="Ses Stüdyosunu kapat">✕</button>' +
+        '</div>' +
+        (!dspSupported
+          ? '<div class="yaktube-studio-warn" role="status">ℹ️ Bu video dış sunucudan (Fediverse CORS korumalı) aktarıldığı için ekolayzır ve %300 ses güçlendirme güvenlik nedeniyle devre dışı bırakıldı. YakTube yerli ve YouTube videolarında tam çalışır.</div>'
+          : '') +
+        '<canvas id="yaktube-studio-spectrum" width="440" height="68" class="yaktube-studio-spectrum" aria-label="Canlı ses frekans görselleştiricisi"></canvas>' +
+        '<div class="yaktube-studio-presets" role="group" aria-label="Hazır ses profilleri">' +
+        presetsHtml +
+        '</div>' +
+        '<div class="yaktube-studio-sliders">' +
+        '<label class="yaktube-studio-row"><span>🔊 Ses Gücü: <strong id="yaktube-studio-gain-val">%' +
+        Math.round(cfg.gain || 100) +
+        '</strong></span>' +
+        '<input id="yaktube-studio-gain" type="range" min="50" max="300" step="5" value="' +
+        Math.round(cfg.gain || 100) +
+        '" aria-label="Ses gücü yüzde" ' +
+        (dspSupported ? '' : 'disabled') +
+        ' /></label>' +
+        '<label class="yaktube-studio-row"><span>🥁 Bas (110 Hz): <strong id="yaktube-studio-bass-val">' +
+        Number(cfg.bass || 0) +
+        ' dB</strong></span>' +
+        '<input id="yaktube-studio-bass" type="range" min="-12" max="12" step="0.5" value="' +
+        Number(cfg.bass || 0) +
+        '" aria-label="Bas seviyesi desibel" ' +
+        (dspSupported ? '' : 'disabled') +
+        ' /></label>' +
+        '<label class="yaktube-studio-row"><span>🗣️ Konuşma Netliği (2.2 kHz): <strong id="yaktube-studio-voice-val">' +
+        Number(cfg.voice || 0) +
+        ' dB</strong></span>' +
+        '<input id="yaktube-studio-voice" type="range" min="-12" max="12" step="0.5" value="' +
+        Number(cfg.voice || 0) +
+        '" aria-label="Konuşma netliği desibel" ' +
+        (dspSupported ? '' : 'disabled') +
+        ' /></label>' +
+        '<label class="yaktube-studio-row"><span>✨ Tiz (7.5 kHz): <strong id="yaktube-studio-treble-val">' +
+        Number(cfg.treble || 0) +
+        ' dB</strong></span>' +
+        '<input id="yaktube-studio-treble" type="range" min="-12" max="12" step="0.5" value="' +
+        Number(cfg.treble || 0) +
+        '" aria-label="Tiz seviyesi desibel" ' +
+        (dspSupported ? '' : 'disabled') +
+        ' /></label>' +
+        '</div>' +
+        '<div class="yaktube-studio-footer">' +
+        '<label class="yaktube-studio-check"><input type="checkbox" id="yaktube-studio-night" ' +
+        (cfg.night ? 'checked ' : '') +
+        (dspSupported ? '' : 'disabled') +
+        '/> Gece Modu (Yüksek sesleri yumuşat, fısıltıları yükselt)</label>' +
+        '<button type="button" id="yaktube-studio-reset" class="yaktube-audio-action-btn">↺ Sıfırla</button>' +
+        '</div>' +
+        '</div>';
+
+      document.body.appendChild(modal);
+
+      function closeStudio() {
+        stopSpectrumLoop();
+        modal.remove();
+        restoreFocusAfterModal();
+        announce('Ses Stüdyosu kapatıldı.');
+      }
+
+      modal.querySelector('#yaktube-studio-close').addEventListener('click', closeStudio);
+      modal.addEventListener('click', function (e) {
+        if (e.target === modal) closeStudio();
+      });
+
+      var gainEl = modal.querySelector('#yaktube-studio-gain');
+      var bassEl = modal.querySelector('#yaktube-studio-bass');
+      var voiceEl = modal.querySelector('#yaktube-studio-voice');
+      var trebleEl = modal.querySelector('#yaktube-studio-treble');
+      var nightEl = modal.querySelector('#yaktube-studio-night');
+
+      function syncInputsFromCfg(nextCfg) {
+        gainEl.value = nextCfg.gain;
+        bassEl.value = nextCfg.bass;
+        voiceEl.value = nextCfg.voice;
+        trebleEl.value = nextCfg.treble;
+        nightEl.checked = Boolean(nextCfg.night);
+        modal.querySelector('#yaktube-studio-gain-val').textContent = '%' + Math.round(nextCfg.gain);
+        modal.querySelector('#yaktube-studio-bass-val').textContent = nextCfg.bass + ' dB';
+        modal.querySelector('#yaktube-studio-voice-val').textContent = nextCfg.voice + ' dB';
+        modal.querySelector('#yaktube-studio-treble-val').textContent = nextCfg.treble + ' dB';
+        modal.querySelectorAll('.yaktube-studio-preset-btn').forEach(function (b) {
+          var active = b.getAttribute('data-preset') === nextCfg.preset;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+      }
+
+      function updateFromSliders(presetName) {
+        var next = {
+          preset: presetName || 'custom',
+          gain: parseFloat(gainEl.value),
+          bass: parseFloat(bassEl.value),
+          voice: parseFloat(voiceEl.value),
+          treble: parseFloat(trebleEl.value),
+          limiter: parseFloat(gainEl.value) > 105 || nightEl.checked,
+          night: Boolean(nightEl.checked)
+        };
+        saveAudioStudioSettings(next);
+        applyAudioStudioSettings(video, next, dspSupported);
+        syncInputsFromCfg(next);
+      }
+
+      [gainEl, bassEl, voiceEl, trebleEl].forEach(function (inp) {
+        inp.addEventListener('input', function () {
+          updateFromSliders('custom');
+        });
+      });
+      nightEl.addEventListener('change', function () {
+        updateFromSliders(nightEl.checked ? 'night' : 'custom');
+        announce(nightEl.checked ? 'Gece dengeleyici modu açıldı.' : 'Gece modu kapatıldı.');
+      });
+
+      modal.querySelectorAll('.yaktube-studio-preset-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var key = btn.getAttribute('data-preset');
+          var preset = AUDIO_PRESETS[key];
+          if (!preset) return;
+          var next = Object.assign({ preset: key }, preset);
+          saveAudioStudioSettings(next);
+          applyAudioStudioSettings(video, next, dspSupported);
+          syncInputsFromCfg(next);
+          announce(preset.label + ' ses profili uygulandı. Ses gücü yüzde ' + preset.gain + '.');
+        });
+      });
+
+      modal.querySelector('#yaktube-studio-reset').addEventListener('click', function () {
+        var def = Object.assign({ preset: 'normal' }, AUDIO_PRESETS.normal);
+        saveAudioStudioSettings(def);
+        applyAudioStudioSettings(video, def, false);
+        syncInputsFromCfg(def);
+        announce('Ses ayarları normale sıfırlandı.');
+      });
+
+      var specCanvas = modal.querySelector('#yaktube-studio-spectrum');
+      if (specCanvas) {
+        startSpectrumLoop(specCanvas, video);
+      }
+      trapFocusInModal(modal);
+      announce('Canlı Ses Stüdyosu açıldı. Yüzde 300 ses güçlendirme ve ekolayzır hazır.');
+    }
+
+    function renderAbLoopPill() {
+      var pill = document.getElementById('yaktube-ab-loop-pill');
+      var barBtn = document.getElementById('yaktube-bar-ab-btn');
+      if (barBtn) {
+        if (abLoopState.active) {
+          barBtn.classList.add('active');
+          barBtn.textContent = '🔂 A-B: ' + formatClockShort(abLoopState.a) + '-' + formatClockShort(abLoopState.b);
+        } else if (abLoopState.a !== null) {
+          barBtn.classList.add('active');
+          barBtn.textContent = '🔂 A: ' + formatClockShort(abLoopState.a) + ' → B?';
+        } else {
+          barBtn.classList.remove('active');
+          barBtn.textContent = '🔂 A-B Döngü';
+        }
+      }
+      if (!abLoopState.active && abLoopState.a === null) {
+        if (pill) pill.remove();
+        return;
+      }
+      if (!pill) {
+        pill = document.createElement('div');
+        pill.id = 'yaktube-ab-loop-pill';
+        pill.className = 'yaktube-ab-loop-pill';
+        pill.setAttribute('role', 'region');
+        pill.setAttribute('aria-label', 'A-B Tekrar Döngüsü Durumu');
+        document.body.appendChild(pill);
+      }
+      pill.innerHTML =
+        '<span>🔂 ' +
+        (abLoopState.active
+          ? 'Döngü Aktif: <b>' +
+            formatClockShort(abLoopState.a) +
+            '</b> ⇄ <b>' +
+            formatClockShort(abLoopState.b) +
+            '</b>'
+          : 'Başlangıç A: <b>' + formatClockShort(abLoopState.a) + '</b> (B için tekrar Alt+B)') +
+        '</span>' +
+        '<button type="button" id="yaktube-ab-clear-btn" class="yaktube-ab-clear-btn" aria-label="A-B döngüsünü iptal et">✕ Kapat</button>';
+      pill.querySelector('#yaktube-ab-clear-btn').addEventListener('click', function () {
+        clearAbLoop(true);
+      });
+    }
+
+    function formatClockShort(sec) {
+      var s = Math.max(0, Math.floor(Number(sec || 0)));
+      var h = Math.floor(s / 3600);
+      var m = Math.floor((s % 3600) / 60);
+      var rem = s % 60;
+      if (h > 0) return h + ':' + (m < 10 ? '0' : '') + m + ':' + (rem < 10 ? '0' : '') + rem;
+      return m + ':' + (rem < 10 ? '0' : '') + rem;
+    }
+
+    function clearAbLoop(announceClear) {
+      var hadAny = abLoopState.a !== null || abLoopState.active;
+      abLoopState.a = null;
+      abLoopState.b = null;
+      abLoopState.active = false;
+      renderAbLoopPill();
+      if (announceClear && hadAny) {
+        announce('A-B tekrar döngüsü kapatıldı.');
+        showQuickToast('🔂 A-B Döngüsü Kapatıldı');
+      }
+    }
+
+    function cycleAbLoop() {
+      var video = getVideoElement();
+      if (!video) {
+        announce('A-B döngüsü için aktif video bulunamadı.');
+        return;
+      }
+      if (abLoopState.a === null) {
+        abLoopState.a = video.currentTime || 0;
+        renderAbLoopPill();
+        announce('A noktası işaretlendi: ' + formatTime(abLoopState.a) + '. Bitiş noktası B için tekrar Alt+B basın.');
+        showQuickToast('🔂 A: ' + formatClockShort(abLoopState.a) + ' (B için tekrar bas)');
+      } else if (abLoopState.b === null) {
+        var bPoint = video.currentTime || 0;
+        if (bPoint <= abLoopState.a + 0.5) {
+          announce('B bitiş noktası A noktasından en az 1 saniye sonra olmalıdır.');
+          showQuickToast("⚠️ B noktası A'dan sonra olmalı");
+          return;
+        }
+        abLoopState.b = bPoint;
+        abLoopState.active = true;
+        video.currentTime = abLoopState.a;
+        if (video.paused) video.play().catch(function () {});
+        renderAbLoopPill();
+        announce(
+          'A-B döngüsü başlatıldı: ' +
+            formatTime(abLoopState.a) +
+            ' ile ' +
+            formatTime(abLoopState.b) +
+            ' arası tekrarlanıyor.'
+        );
+        showQuickToast('🔂 Döngü: ' + formatClockShort(abLoopState.a) + ' ⇄ ' + formatClockShort(abLoopState.b));
+      } else {
+        clearAbLoop(true);
+      }
+    }
 
     async function requestScreenWakeLock() {
       try {
@@ -1183,10 +1704,12 @@ try {
             '<div class="yaktube-audio-blank-content">' +
             '<div style="font-size:48px; margin-bottom:12px;">📻</div>' +
             '<h3 style="margin:0 0 8px 0; font-size:20px; font-weight:700; color:#ff8f37;">Yalnızca Ses Modu Aktif</h3>' +
-            '<p style="margin:0 0 16px 0; font-size:14px; color:#aaa; max-width:380px;">Ekran pil ve veri tasarrufu için karartıldı. Arka planda çalma desteklenir.</p>' +
-            '<div style="display:flex; gap:12px; justify-content:center; flex-wrap:wrap;">' +
+            '<p style="margin:0 0 12px 0; font-size:14px; color:#aaa; max-width:380px;">Ekran pil ve veri tasarrufu için karartıldı. Arka planda çalma ve canlı spektrum desteklenir.</p>' +
+            '<canvas id="yaktube-audio-blank-canvas" width="360" height="58" class="yaktube-studio-spectrum" aria-label="Canlı ses dalgası"></canvas>' +
+            '<div style="display:flex; gap:12px; justify-content:center; flex-wrap:wrap; margin-top:14px;">' +
             '<button id="yaktube-exit-audio-btn" class="yaktube-audio-action-btn" aria-label="Görüntüyü Aç ve Ses Modundan Çık">🎬 Görüntüyü Aç (Alt+O)</button>' +
             '<button id="yaktube-toggle-play-audio-btn" class="yaktube-audio-action-btn" aria-label="Oynat veya Duraklat">⏯️ Oynat / Duraklat (Boşluk)</button>' +
+            '<button id="yaktube-blank-studio-btn" class="yaktube-audio-action-btn" aria-label="Canlı Ses Stüdyosunu Aç (Alt+E)">🎛️ Ses Stüdyosu</button>' +
             '</div>' +
             '</div>';
 
@@ -1204,9 +1727,17 @@ try {
               }
             });
           }
+          var blankStudioBtn = overlay.querySelector('#yaktube-blank-studio-btn');
+          if (blankStudioBtn) {
+            blankStudioBtn.addEventListener('click', openAudioStudioModal);
+          }
           document.body.appendChild(overlay);
         }
         overlay.style.display = 'flex';
+        var blankCanvas = overlay.querySelector('#yaktube-audio-blank-canvas');
+        if (blankCanvas) {
+          startSpectrumLoop(blankCanvas, video);
+        }
         requestScreenWakeLock();
         if (audioBtn) {
           audioBtn.classList.add('active');
@@ -1217,6 +1748,7 @@ try {
         );
         showQuickToast('📻 Yalnızca Ses Modu Açık');
       } else {
+        stopSpectrumLoop();
         if (overlay) overlay.style.display = 'none';
         releaseScreenWakeLock();
         if (audioBtn) {
@@ -1229,10 +1761,15 @@ try {
     }
 
     // ============================================================================
-    // 3. Accessible Live Transcript Reader (NLnet WCAG 2.2 AAA Milestone)
+    // 3. Accessible Smart Transcript & Chapter Reader (NLnet WCAG 2.2 AAA Milestone)
     // ============================================================================
     var liveTranscriptCues = [];
     var isTranscriptPanelOpen = false;
+
+    function getActiveWatchVideoSlug() {
+      var m = window.location.pathname.match(/\/videos\/watch\/([a-zA-Z0-9_-]+)/);
+      return m ? m[1] : null;
+    }
 
     function extractVideoCaptions() {
       var video = getVideoElement();
@@ -1244,16 +1781,203 @@ try {
         if (track.cues && track.cues.length) {
           for (var j = 0; j < track.cues.length; j++) {
             var cue = track.cues[j];
+            var txt = (cue.text || '').replace(/<[^>]*>/g, '').trim();
+            if (!txt) continue;
             cuesList.push({
               startTime: cue.startTime,
               endTime: cue.endTime,
-              text: (cue.text || '').replace(/<[^>]*>/g, '').trim()
+              text: txt
             });
           }
           break;
         }
       }
       return cuesList;
+    }
+
+    function bindTranscriptPanelContent(panel, data) {
+      if (!panel) return;
+      var chaptersWrap = panel.querySelector('#yaktube-transcript-chapters');
+      var listEl = panel.querySelector('#yaktube-transcript-list');
+      var metaEl = panel.querySelector('#yaktube-transcript-meta');
+      var langSelectWrap = panel.querySelector('#yaktube-transcript-langs');
+      var video = getVideoElement();
+      var curTime = video ? video.currentTime : 0;
+
+      var cues = (data && Array.isArray(data.cues) ? data.cues : []).map(function (c) {
+        return {
+          startTime: c.startTime !== undefined ? Number(c.startTime) : Number(c.start || 0),
+          endTime: c.endTime !== undefined ? Number(c.endTime) : Number(c.end || c.start || 0),
+          text: String(c.text || '').trim()
+        };
+      });
+      var chapters = data && Array.isArray(data.chapters) ? data.chapters : [];
+
+      if (metaEl) {
+        var badgeParts = [];
+        if (data && data.source === 'youtube-manual') badgeParts.push('YouTube Altyazısı');
+        else if (data && data.source === 'youtube-auto') badgeParts.push('YouTube Otomatik Altyazı');
+        else if (data && data.source === 'peertube-caption') badgeParts.push('Sunucu Altyazısı');
+        else if (data && data.source === 'html5-track') badgeParts.push('Oynatıcı Altyazısı');
+        if (data && data.language) badgeParts.push('Dil: ' + data.language.toUpperCase());
+        if (chapters.length > 0) badgeParts.push(chapters.length + ' Bölüm');
+        if (cues.length > 0) badgeParts.push(cues.length + ' Satır');
+        metaEl.textContent = badgeParts.join(' • ');
+      }
+
+      if (langSelectWrap && data && Array.isArray(data.availableLanguages) && data.availableLanguages.length > 1) {
+        var langHtml = '';
+        data.availableLanguages.slice(0, 6).forEach(function (l) {
+          var isSel = data.language && String(data.language).toLowerCase() === String(l.code).toLowerCase();
+          langHtml +=
+            '<button type="button" class="yaktube-transcript-lang-btn ' +
+            (isSel ? 'active' : '') +
+            '" data-lang="' +
+            escapeHtml(l.code) +
+            '">' +
+            escapeHtml(l.name || l.code) +
+            (l.auto ? ' (Oto)' : '') +
+            '</button>';
+        });
+        langSelectWrap.innerHTML = langHtml;
+        langSelectWrap.style.display = 'flex';
+        langSelectWrap.querySelectorAll('.yaktube-transcript-lang-btn').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var targetLang = btn.getAttribute('data-lang');
+            loadServerTranscriptForPanel(panel, targetLang);
+          });
+        });
+      }
+
+      if (chaptersWrap) {
+        if (chapters.length > 0) {
+          var chHtml =
+            '<div class="yaktube-chapters-title">📑 Video Bölümleri:</div><div class="yaktube-chapters-row">';
+          chapters.forEach(function (ch) {
+            var chStart = Number(ch.start || 0);
+            chHtml +=
+              '<button type="button" class="yaktube-chapter-chip" data-start="' +
+              chStart +
+              '" aria-label="Bölüm ' +
+              escapeHtml(formatClockShort(chStart) + ' ' + ch.title) +
+              '">' +
+              '<span class="yaktube-chapter-time">' +
+              escapeHtml(formatClockShort(chStart)) +
+              '</span> ' +
+              escapeHtml(ch.title) +
+              '</button>';
+          });
+          chHtml += '</div>';
+          chaptersWrap.innerHTML = chHtml;
+          chaptersWrap.style.display = 'block';
+          chaptersWrap.querySelectorAll('.yaktube-chapter-chip').forEach(function (chip) {
+            chip.addEventListener('click', function () {
+              var s = parseFloat(chip.getAttribute('data-start'));
+              var v = getVideoElement();
+              if (v && !isNaN(s)) {
+                v.currentTime = s;
+                if (v.paused) v.play().catch(function () {});
+                announce(formatTime(s) + ' bölümüne atlandı: ' + chip.textContent.trim());
+              }
+            });
+          });
+        } else {
+          chaptersWrap.style.display = 'none';
+          chaptersWrap.innerHTML = '';
+        }
+      }
+
+      if (!listEl) return;
+      liveTranscriptCues = cues;
+
+      if (cues.length > 0) {
+        var listHtml = '';
+        cues.forEach(function (c) {
+          var isActive = curTime >= c.startTime && curTime <= c.endTime;
+          listHtml +=
+            '<li class="yaktube-transcript-item ' +
+            (isActive ? 'active' : '') +
+            '" data-start="' +
+            c.startTime +
+            '" tabindex="0" role="button" aria-label="' +
+            escapeHtml(formatClockShort(c.startTime) + ': ' + c.text) +
+            '">' +
+            '<span class="yaktube-transcript-time">' +
+            escapeHtml(formatClockShort(c.startTime)) +
+            '</span>' +
+            '<span class="yaktube-transcript-text">' +
+            escapeHtml(c.text) +
+            '</span>' +
+            '</li>';
+        });
+        listEl.innerHTML = listHtml;
+        listEl.querySelectorAll('.yaktube-transcript-item').forEach(function (item) {
+          function jumpToCue() {
+            var start = parseFloat(item.getAttribute('data-start'));
+            var v = getVideoElement();
+            if (v && !isNaN(start)) {
+              v.currentTime = start;
+              if (v.paused) v.play().catch(function () {});
+              announce(
+                formatTime(start) + ' konumuna gidildi: ' + item.querySelector('.yaktube-transcript-text').textContent
+              );
+            }
+          }
+          item.addEventListener('click', jumpToCue);
+          item.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              jumpToCue();
+            }
+          });
+        });
+      } else {
+        listEl.innerHTML =
+          '<li class="yaktube-transcript-empty" style="padding:20px; text-align:center; color:#94a3b8; list-style:none;">' +
+          '<p style="font-size:14px; margin:0 0 6px 0;">📄 Bu video için altyazı veya transkript metni bulunamadı.</p>' +
+          (chapters.length > 0
+            ? '<p style="font-size:12px; color:#ff8f37; margin:0;">Yukarıdaki 📑 Bölüm zaman damgalarından videonun kısımlarına doğrudan atlayabilirsiniz.</p>'
+            : '<p style="font-size:12px; color:#64748b; margin:0;">Video kaynağı veya YouTube tarafında herkese açık altyazı bulunmuyor.</p>') +
+          '</li>';
+      }
+    }
+
+    function loadServerTranscriptForPanel(panel, langCode) {
+      var slug = getActiveWatchVideoSlug();
+      if (!slug || !panel || !document.body.contains(panel)) return;
+      var statusEl = panel.querySelector('#yaktube-transcript-loading');
+      if (statusEl) {
+        statusEl.style.display = 'block';
+        statusEl.textContent = '⏳ Akıllı altyazı ve zaman damgalı bölümler getiriliyor...';
+      }
+      var querySuffix = langCode ? '?lang=' + encodeURIComponent(langCode) : '';
+      fetchPluginJson('/video-transcript/' + encodeURIComponent(slug) + querySuffix)
+        .then(function (data) {
+          if (!document.body.contains(panel)) return;
+          if (statusEl) statusEl.style.display = 'none';
+          if (data && data.ok) {
+            var localFallback = extractVideoCaptions();
+            if ((!data.cues || data.cues.length === 0) && localFallback.length > 0) {
+              data.cues = localFallback;
+              if (!data.source || data.source === 'none' || data.source === 'description') {
+                data.source = 'html5-track';
+              }
+            }
+            bindTranscriptPanelContent(panel, data);
+            var msg =
+              'Transkript güncellendi: ' +
+              ((data.cues && data.cues.length) || 0) +
+              ' satır' +
+              (data.chapters && data.chapters.length ? ' ve ' + data.chapters.length + ' bölüm' : '') +
+              '.';
+            announce(msg);
+          }
+        })
+        .catch(function () {
+          if (statusEl && document.body.contains(panel)) {
+            statusEl.style.display = 'none';
+          }
+        });
     }
 
     function openTranscriptPanel() {
@@ -1270,60 +1994,30 @@ try {
       isTranscriptPanelOpen = true;
 
       var cues = extractVideoCaptions();
-      var video = getVideoElement();
-      var curTime = video ? video.currentTime : 0;
 
       var panel = document.createElement('div');
       panel.id = 'yaktube-transcript-panel';
       panel.className = 'yaktube-transcript-panel';
       panel.setAttribute('role', 'region');
-      panel.setAttribute('aria-label', 'Video Transkript ve Canlı Metin İnceleyici');
-
-      var listHtml = '';
-      if (cues && cues.length) {
-        liveTranscriptCues = cues;
-        cues.forEach(function (c, idx) {
-          var isActive = curTime >= c.startTime && curTime <= c.endTime;
-          listHtml +=
-            '<li class="yaktube-transcript-item ' +
-            (isActive ? 'active' : '') +
-            '" data-start="' +
-            c.startTime +
-            '" tabindex="0" role="button" aria-label="' +
-            formatTime(c.startTime) +
-            ': ' +
-            c.text +
-            '">' +
-            '<span class="yaktube-transcript-time">' +
-            formatTime(c.startTime) +
-            '</span>' +
-            '<span class="yaktube-transcript-text">' +
-            c.text +
-            '</span>' +
-            '</li>';
-        });
-      } else {
-        listHtml =
-          '<div class="yaktube-transcript-empty" style="padding:24px; text-align:center; color:#aaa;">' +
-          '<p style="font-size:15px; margin-bottom:8px;">📄 Bu video için otomatik altyazı veya transkript henüz hazır değil.</p>' +
-          '<p style="font-size:13px; color:#777;">Video oynatıcısındaki Altyazı (CC) butonunu açarak dili seçebilirsiniz.</p>' +
-          '</div>';
-      }
+      panel.setAttribute('aria-label', 'Video Transkript ve Bölümler Paneli');
 
       panel.innerHTML =
         '<div class="yaktube-transcript-header">' +
-        '<div style="display:flex; align-items:center; gap:8px;">' +
+        '<div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">' +
         '<span style="font-size:18px;">📜</span>' +
-        '<h3 style="margin:0; font-size:16px; font-weight:700; color:#ff8f37;">Video Transkripti</h3>' +
+        '<h3 style="margin:0; font-size:16px; font-weight:700; color:#ff8f37;">Akıllı Transkript &amp; Bölümler</h3>' +
+        '<span id="yaktube-transcript-meta" style="font-size:12px; color:#94a3b8;"></span>' +
         '</div>' +
-        '<div style="display:flex; align-items:center; gap:8px;">' +
+        '<div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">' +
         '<input type="text" id="yaktube-transcript-search" class="yaktube-transcript-search" placeholder="Transkriptte ara..." aria-label="Transkript içinde kelime ara" />' +
-        '<button id="yaktube-transcript-close" class="yaktube-voice-modal-close-btn" aria-label="Transkript panelini kapat">✕</button>' +
+        '<button type="button" id="yaktube-transcript-copy" class="yaktube-audio-action-btn" style="padding:6px 10px; font-size:12px;" aria-label="Tüm transkripti panoya kopyala">📋 Kopyala</button>' +
+        '<button type="button" id="yaktube-transcript-close" class="yaktube-voice-modal-close-btn" aria-label="Transkript panelini kapat">✕</button>' +
         '</div>' +
         '</div>' +
-        '<ul id="yaktube-transcript-list" class="yaktube-transcript-list" role="list">' +
-        listHtml +
-        '</ul>';
+        '<div id="yaktube-transcript-langs" class="yaktube-transcript-langs" style="display:none;"></div>' +
+        '<div id="yaktube-transcript-chapters" class="yaktube-transcript-chapters" style="display:none;"></div>' +
+        '<div id="yaktube-transcript-loading" class="yaktube-transcript-loading" style="display:none;"></div>' +
+        '<ul id="yaktube-transcript-list" class="yaktube-transcript-list" role="list"></ul>';
 
       var closeBtn = panel.querySelector('#yaktube-transcript-close');
       if (closeBtn) {
@@ -1331,29 +2025,35 @@ try {
           panel.remove();
           isTranscriptPanelOpen = false;
           restoreFocusAfterModal();
+          announce('Transkript paneli kapatıldı.');
         });
       }
 
-      // Click on cue to jump video
-      panel.querySelectorAll('.yaktube-transcript-item').forEach(function (item) {
-        function jumpToCue() {
-          var start = parseFloat(item.getAttribute('data-start'));
-          var v = getVideoElement();
-          if (v && !isNaN(start)) {
-            v.currentTime = start;
-            if (v.paused) v.play();
-            announce(
-              formatTime(start) + ' konumuna gidildi: ' + item.querySelector('.yaktube-transcript-text').textContent
-            );
+      var copyBtn = panel.querySelector('#yaktube-transcript-copy');
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          if (!liveTranscriptCues || !liveTranscriptCues.length) {
+            showQuickToast('⚠️ Kopyalanacak transkript yok');
+            return;
           }
-        }
-        item.addEventListener('click', jumpToCue);
-        item.addEventListener('keydown', function (e) {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            jumpToCue();
+          var plain = liveTranscriptCues
+            .map(function (c) {
+              return '[' + formatClockShort(c.startTime) + '] ' + c.text;
+            })
+            .join('\n');
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(plain).then(function () {
+              showQuickToast('📋 Transkript panoya kopyalandı (' + liveTranscriptCues.length + ' satır)');
+              announce('Transkript panoya kopyalandı.');
+            });
           }
         });
+      }
+
+      bindTranscriptPanelContent(panel, {
+        source: cues.length ? 'html5-track' : 'none',
+        cues: cues,
+        chapters: []
       });
 
       // Live search in transcript
@@ -1362,7 +2062,8 @@ try {
         searchInp.addEventListener('input', function (e) {
           var query = (e.target.value || '').toLowerCase().trim();
           panel.querySelectorAll('.yaktube-transcript-item').forEach(function (item) {
-            var txt = (item.querySelector('.yaktube-transcript-text').textContent || '').toLowerCase();
+            var txtEl = item.querySelector('.yaktube-transcript-text');
+            var txt = ((txtEl && txtEl.textContent) || '').toLowerCase();
             item.style.display = txt.includes(query) ? 'flex' : 'none';
           });
         });
@@ -1377,10 +2078,319 @@ try {
         document.body.appendChild(panel);
       }
 
+      loadServerTranscriptForPanel(panel, '');
       trapFocusInModal(panel);
       announce(
-        'Transkript paneli açıldı. ' + (cues.length ? cues.length + ' satır metin bulundu.' : 'Altyazı bulunamadı.')
+        'Akıllı transkript ve bölümler paneli açıldı. ' +
+          (cues.length ? cues.length + ' satır hazır, YouTube kaynakları da taranıyor.' : 'Veriler getiriliyor.')
       );
+    }
+
+    // ============================================================================
+    // 3b. Persistent Personal Playback Queue (Alt+R / + Sıraya Ekle)
+    // ============================================================================
+    var PLAY_QUEUE_STORAGE_KEY = 'yaktube_play_queue_v1';
+
+    function makeQueueKey(item) {
+      if (!item) return '';
+      if (item.uuid) return 'uuid:' + item.uuid;
+      if (item.id && !String(item.id).startsWith('local')) return 'yt:' + item.id;
+      if (item.localUrl) return 'url:' + item.localUrl;
+      if (item.url) return 'url:' + item.url;
+      return 'title:' + (item.title || '');
+    }
+
+    function loadPlayQueue() {
+      try {
+        var raw = localStorage.getItem(PLAY_QUEUE_STORAGE_KEY);
+        var arr = raw ? JSON.parse(raw) : [];
+        return Array.isArray(arr) ? arr : [];
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function savePlayQueue(list) {
+      try {
+        localStorage.setItem(PLAY_QUEUE_STORAGE_KEY, JSON.stringify(Array.isArray(list) ? list : []));
+      } catch (e) {}
+      syncQueueCountersUI();
+    }
+
+    function syncQueueCountersUI() {
+      var list = loadPlayQueue();
+      var count = list.length;
+      var barBtn = document.getElementById('yaktube-bar-queue-btn');
+      if (barBtn) {
+        barBtn.textContent = count > 0 ? '📋 Sıra (' + count + ')' : '📋 Sıra';
+        barBtn.classList.toggle('active', count > 0);
+      }
+      var miniBtn = document.getElementById('yaktube-floating-queue-btn');
+      if (count > 0) {
+        if (!miniBtn) {
+          miniBtn = document.createElement('button');
+          miniBtn.id = 'yaktube-floating-queue-btn';
+          miniBtn.type = 'button';
+          miniBtn.className = 'yaktube-floating-queue-btn';
+          miniBtn.setAttribute('aria-label', 'Çalma sırasını aç (Alt+R)');
+          miniBtn.addEventListener('click', openPlayQueueDrawer);
+          document.body.appendChild(miniBtn);
+        }
+        miniBtn.textContent = '📋 Çalma Sırası (' + count + ')';
+      } else if (miniBtn) {
+        miniBtn.remove();
+      }
+    }
+
+    function addToPlayQueue(rawItem) {
+      if (!rawItem) return false;
+      var item = {
+        key: makeQueueKey(rawItem),
+        id: rawItem.id || '',
+        uuid: rawItem.uuid || '',
+        title: rawItem.title || 'Adsız Video',
+        channel: rawItem.channel || getInstanceName(),
+        durationFormatted: rawItem.durationFormatted || '',
+        localUrl: rawItem.localUrl || '',
+        url: rawItem.url || '',
+        thumbnail: rawItem.thumbnail || '/client/assets/images/default-thumbnail.jpg',
+        isLive: Boolean(rawItem.isLive)
+      };
+      if (!item.key) return false;
+      var queue = loadPlayQueue();
+      var already = queue.some(function (q) {
+        return q.key === item.key;
+      });
+      if (already) {
+        showQuickToast('ℹ️ Bu video zaten çalma sıranızda');
+        announce(item.title + ' zaten çalma sıranızda bulunuyor.');
+        return false;
+      }
+      queue.push(item);
+      savePlayQueue(queue);
+      showQuickToast('➕ Sıraya Eklendi (' + queue.length + '): ' + item.title);
+      announce(item.title + ' çalma sırasına eklendi. Sırada ' + queue.length + ' video var.');
+      return true;
+    }
+
+    function getNextQueueItem(consume) {
+      var queue = loadPlayQueue();
+      if (!queue.length) return null;
+      var curSlug = getActiveWatchVideoSlug();
+      var idx = 0;
+      if (curSlug) {
+        var foundIdx = queue.findIndex(function (q) {
+          var slugMatch = (q.uuid && q.uuid === curSlug) || (q.localUrl && q.localUrl.indexOf(curSlug) !== -1);
+          return !slugMatch;
+        });
+        if (foundIdx === -1) return null;
+        idx = foundIdx;
+      }
+      var picked = queue[idx];
+      if (consume && picked) {
+        queue.splice(idx, 1);
+        savePlayQueue(queue);
+      }
+      return picked;
+    }
+
+    function playSpecificQueueItem(item, indexToRemove) {
+      if (!item) return false;
+      if (typeof indexToRemove === 'number') {
+        var q = loadPlayQueue();
+        if (indexToRemove >= 0 && indexToRemove < q.length) {
+          q.splice(indexToRemove, 1);
+          savePlayQueue(q);
+        }
+      }
+      var targetLocal = item.localUrl || (item.uuid ? '/videos/watch/' + item.uuid : '');
+      if (targetLocal) {
+        announce('Çalma sırasından oynatılıyor: ' + item.title);
+        showQuickToast('▶️ Sıradan: ' + item.title);
+        currentActiveVideoKey = null;
+        window.location.href = targetLocal;
+        return true;
+      }
+      if (item.url) {
+        announce("Çalma sırasındaki video YakTube'a aktarılıp oynatılıyor: " + item.title);
+        var dummyBtn = document.createElement('button');
+        handleImport(item.url, dummyBtn, item.title);
+        return true;
+      }
+      return false;
+    }
+
+    function openPlayQueueDrawer() {
+      var existing = document.getElementById('yaktube-queue-drawer');
+      if (existing) {
+        existing.remove();
+        restoreFocusAfterModal();
+        announce('Çalma sırası çekmecesi kapatıldı.');
+        return;
+      }
+
+      recordFocusBeforeModal();
+      var modal = document.createElement('div');
+      modal.id = 'yaktube-queue-drawer';
+      modal.className = 'yaktube-feature-modal-backdrop';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-labelledby', 'yaktube-queue-title');
+
+      function renderDrawer() {
+        var queue = loadPlayQueue();
+        var bodyHtml = '';
+        if (!queue.length) {
+          bodyHtml =
+            '<div style="padding:28px 16px; text-align:center; color:#94a3b8;">' +
+            '<div style="font-size:34px; margin-bottom:8px;">📋</div>' +
+            '<p style="margin:0 0 6px 0; font-size:15px; color:#e2e8f0; font-weight:700;">Çalma sıranız şu an boş</p>' +
+            '<p style="margin:0; font-size:13px;">Arama sonuçlarındaki veya önerilen videolardaki <b>+ Sıraya Ekle</b> butonuna basarak arka arkaya oynatılacak kendi listenizi oluşturabilirsiniz.</p>' +
+            '</div>';
+        } else {
+          bodyHtml = '<ol class="yaktube-queue-list">';
+          queue.forEach(function (q, idx) {
+            bodyHtml +=
+              '<li class="yaktube-queue-item">' +
+              '<span class="yaktube-queue-num">' +
+              (idx + 1) +
+              '</span>' +
+              '<img src="' +
+              escapeHtml(q.thumbnail || '/client/assets/images/default-thumbnail.jpg') +
+              '" alt="" class="yaktube-queue-thumb" onerror="this.src=\'/client/assets/images/default-thumbnail.jpg\'" />' +
+              '<div class="yaktube-queue-meta">' +
+              '<div class="yaktube-queue-item-title">' +
+              escapeHtml(q.title) +
+              '</div>' +
+              '<div class="yaktube-queue-item-sub">' +
+              escapeHtml(q.channel || '') +
+              (q.durationFormatted ? ' • ' + escapeHtml(q.durationFormatted) : '') +
+              (q.localUrl || q.uuid ? ' • ✅ Hazır' : ' • 📥 İndirilecek') +
+              '</div>' +
+              '</div>' +
+              '<div class="yaktube-queue-item-actions">' +
+              '<button type="button" class="yaktube-queue-act-btn yaktube-queue-play-one" data-idx="' +
+              idx +
+              '" aria-label="Sıradaki ' +
+              escapeHtml(q.title) +
+              ' videosunu hemen oynat">▶️</button>' +
+              (idx > 0
+                ? '<button type="button" class="yaktube-queue-act-btn yaktube-queue-up" data-idx="' +
+                  idx +
+                  '" aria-label="Yukarı taşı">⬆️</button>'
+                : '') +
+              (idx < queue.length - 1
+                ? '<button type="button" class="yaktube-queue-act-btn yaktube-queue-down" data-idx="' +
+                  idx +
+                  '" aria-label="Aşağı taşı">⬇️</button>'
+                : '') +
+              '<button type="button" class="yaktube-queue-act-btn yaktube-queue-del" data-idx="' +
+              idx +
+              '" aria-label="Sıradan çıkar">🗑️</button>' +
+              '</div>' +
+              '</li>';
+          });
+          bodyHtml += '</ol>';
+        }
+
+        modal.innerHTML =
+          '<div class="yaktube-feature-modal yaktube-queue-modal">' +
+          '<div class="yaktube-feature-modal-header">' +
+          '<h3 id="yaktube-queue-title">📋 Kişisel Çalma Sırası (' +
+          queue.length +
+          ')</h3>' +
+          '<button type="button" id="yaktube-queue-close" class="yaktube-voice-modal-close-btn" aria-label="Çalma sırasını kapat">✕</button>' +
+          '</div>' +
+          '<div class="yaktube-queue-scroll">' +
+          bodyHtml +
+          '</div>' +
+          '<div class="yaktube-studio-footer">' +
+          '<button type="button" id="yaktube-queue-play-next" class="yaktube-audio-action-btn" ' +
+          (queue.length ? '' : 'disabled') +
+          '>⏭️ İlkini Hemen Oynat</button>' +
+          '<button type="button" id="yaktube-queue-clear" class="yaktube-audio-action-btn" ' +
+          (queue.length ? '' : 'disabled') +
+          '>🧹 Listeyi Temizle</button>' +
+          '</div>' +
+          '</div>';
+
+        modal.querySelector('#yaktube-queue-close').addEventListener('click', closeQueue);
+        modal.querySelector('#yaktube-queue-play-next').addEventListener('click', function () {
+          var q = loadPlayQueue();
+          if (q.length) {
+            closeQueue();
+            playSpecificQueueItem(q[0], 0);
+          }
+        });
+        modal.querySelector('#yaktube-queue-clear').addEventListener('click', function () {
+          savePlayQueue([]);
+          renderDrawer();
+          announce('Çalma sırası tamamen temizlendi.');
+        });
+        modal.querySelectorAll('.yaktube-queue-play-one').forEach(function (b) {
+          b.addEventListener('click', function () {
+            var idx = parseInt(b.getAttribute('data-idx'), 10);
+            var q = loadPlayQueue();
+            if (q[idx]) {
+              closeQueue();
+              playSpecificQueueItem(q[idx], idx);
+            }
+          });
+        });
+        modal.querySelectorAll('.yaktube-queue-up').forEach(function (b) {
+          b.addEventListener('click', function () {
+            var idx = parseInt(b.getAttribute('data-idx'), 10);
+            var q = loadPlayQueue();
+            if (idx > 0 && idx < q.length) {
+              var tmp = q[idx - 1];
+              q[idx - 1] = q[idx];
+              q[idx] = tmp;
+              savePlayQueue(q);
+              renderDrawer();
+              announce('Video bir üst sıraya taşındı.');
+            }
+          });
+        });
+        modal.querySelectorAll('.yaktube-queue-down').forEach(function (b) {
+          b.addEventListener('click', function () {
+            var idx = parseInt(b.getAttribute('data-idx'), 10);
+            var q = loadPlayQueue();
+            if (idx >= 0 && idx < q.length - 1) {
+              var tmp = q[idx + 1];
+              q[idx + 1] = q[idx];
+              q[idx] = tmp;
+              savePlayQueue(q);
+              renderDrawer();
+              announce('Video bir alt sıraya taşındı.');
+            }
+          });
+        });
+        modal.querySelectorAll('.yaktube-queue-del').forEach(function (b) {
+          b.addEventListener('click', function () {
+            var idx = parseInt(b.getAttribute('data-idx'), 10);
+            var q = loadPlayQueue();
+            var removed = q.splice(idx, 1)[0];
+            savePlayQueue(q);
+            renderDrawer();
+            announce((removed ? removed.title : 'Video') + ' sıradan çıkarıldı.');
+          });
+        });
+      }
+
+      function closeQueue() {
+        modal.remove();
+        restoreFocusAfterModal();
+        announce('Çalma sırası kapatıldı.');
+      }
+
+      modal.addEventListener('click', function (e) {
+        if (e.target === modal) closeQueue();
+      });
+
+      document.body.appendChild(modal);
+      renderDrawer();
+      trapFocusInModal(modal);
+      announce('Kişisel çalma sırası penceresi açıldı.');
     }
 
     // Sync transcript highlight with current video time
@@ -1393,17 +2403,20 @@ try {
       if (!panel) return;
 
       var items = panel.querySelectorAll('.yaktube-transcript-item');
+      var bestItem = null;
       items.forEach(function (item) {
         var start = parseFloat(item.getAttribute('data-start'));
-        var isActive = Math.abs(curTime - start) < 3;
-        if (isActive && !item.classList.contains('active')) {
-          items.forEach(function (i) {
-            i.classList.remove('active');
-          });
-          item.classList.add('active');
+        if (!isNaN(start) && start <= curTime + 0.5) {
+          bestItem = item;
         }
       });
-    }, 1500);
+      if (bestItem && !bestItem.classList.contains('active')) {
+        items.forEach(function (i) {
+          i.classList.remove('active');
+        });
+        bestItem.classList.add('active');
+      }
+    }, 1200);
 
     // ============================================================================
     // 4. Fediverse Clean Share & Timestamp Generator (Privacy First)
@@ -1581,8 +2594,12 @@ try {
           '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + M</span> veya <span class="yaktube-kbd">M</span></td><td>Sesi Kapat / Aç (Mute)</td></tr>' +
           '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + T</span> veya <span class="yaktube-kbd">T</span></td><td>Sinema / Tiyatro Modu</td></tr>' +
           '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + I</span> veya <span class="yaktube-kbd">I</span></td><td>Hızlı Video Bilgisi & İstatistikler</td></tr>' +
-          '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + C</span></td><td>📜 Canlı Video Transkript Panelini Aç / Kapat</td></tr>' +
-          '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + O</span></td><td>📻 Yalnızca Ses & Ekran Karartma Modu</td></tr>' +
+          '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + C</span></td><td>📜 Akıllı Transkript &amp; Bölümler Paneli</td></tr>' +
+          '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + E</span></td><td>🎛️ Canlı Ses Stüdyosu (EQ &amp; %300 Güç)</td></tr>' +
+          '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + B</span></td><td>🔂 A-B Tekrar Döngüsü (İşaretle / Kapat)</td></tr>' +
+          '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + R</span></td><td>📋 Kişisel Çalma Sırası (Kuyruk)</td></tr>' +
+          '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + G</span> veya <span class="yaktube-kbd">Ctrl + Shift + K</span></td><td>⌘ Hızlı Komut Paleti</td></tr>' +
+          '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + O</span></td><td>📻 Yalnızca Ses &amp; Ekran Karartma Modu</td></tr>' +
           '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">F6</span> / <span class="yaktube-kbd">Shift + F6</span></td><td>🎯 Mantıksal Bölge Gezinmesi (Landmarks)</td></tr>' +
           '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + U</span></td><td>⏱️ Uyku Zamanlayıcısı (Sleep Timer)</td></tr>' +
           '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);"><td style="padding:8px 0;"><span class="yaktube-kbd">Alt + Q</span></td><td>📱 Telefonda Devam Et (QR Kod)</td></tr>' +
@@ -2874,7 +3891,10 @@ try {
         '<button id="yaktube-bar-theater-btn" class="yaktube-player-action-btn" aria-label="Sinema Modunu Aç/Kapat (Alt+T)">🎭 Sinema</button>' +
         '<button id="yaktube-bar-info-btn" class="yaktube-player-action-btn" aria-label="Video Bilgisi ve İstatistikleri (Alt+I)">📊 Bilgi</button>' +
         '<button id="yaktube-bar-audio-btn" class="yaktube-player-action-btn" aria-label="Yalnızca Ses ve Ekran Karartma Modu (Alt+O)" title="Yalnızca Ses & Ekran Karart (Alt+O)">📻 Ses Modu</button>' +
-        '<button id="yaktube-bar-transcript-btn" class="yaktube-player-action-btn" aria-label="Canlı Video Transkripti (Alt+C)" title="Transkript (Alt+C)">📜 Transkript</button>' +
+        '<button id="yaktube-bar-studio-btn" class="yaktube-player-action-btn" aria-label="Canlı Ses Stüdyosu EQ ve Yüzde 300 Boost (Alt+E)" title="Ses Stüdyosu (Alt+E)">🎛️ Ses Stüdyosu</button>' +
+        '<button id="yaktube-bar-ab-btn" class="yaktube-player-action-btn" aria-label="A-B Tekrar Döngüsü İşaretle veya Kapat (Alt+B)" title="A-B Tekrar Döngüsü (Alt+B)">🔂 A-B Döngü</button>' +
+        '<button id="yaktube-bar-queue-btn" class="yaktube-player-action-btn" aria-label="Kişisel Çalma Sırası Çekmecesi (Alt+R)" title="Çalma Sırası (Alt+R)">📋 Sıra</button>' +
+        '<button id="yaktube-bar-transcript-btn" class="yaktube-player-action-btn" aria-label="Canlı Video Transkripti ve Bölümler (Alt+C)" title="Transkript & Bölümler (Alt+C)">📜 Transkript</button>' +
         '<button id="yaktube-bar-share-btn" class="yaktube-player-action-btn" aria-label="Temiz Fediverse Paylaşımı (Alt+S)" title="Temiz Paylaşım (Alt+S)">🔗 Paylaş</button>' +
         '<button id="yaktube-bar-help-btn" class="yaktube-player-action-btn" aria-label="Kısayol Kılavuzu (Alt+H veya F1)">⌨️ Kısayollar</button>';
 
@@ -2961,6 +3981,31 @@ try {
         });
       }
 
+      var studioBtn = bar.querySelector('#yaktube-bar-studio-btn');
+      if (studioBtn) {
+        if (isNonDefaultAudioConfig(loadAudioStudioSettings())) {
+          studioBtn.classList.add('active');
+        }
+        studioBtn.addEventListener('click', function () {
+          openAudioStudioModal();
+        });
+      }
+
+      var abBtn = bar.querySelector('#yaktube-bar-ab-btn');
+      if (abBtn) {
+        abBtn.addEventListener('click', function () {
+          cycleAbLoop();
+        });
+      }
+
+      var queueBarBtn = bar.querySelector('#yaktube-bar-queue-btn');
+      if (queueBarBtn) {
+        queueBarBtn.addEventListener('click', function () {
+          openPlayQueueDrawer();
+        });
+        syncQueueCountersUI();
+      }
+
       var transcriptBtn = bar.querySelector('#yaktube-bar-transcript-btn');
       if (transcriptBtn) {
         transcriptBtn.addEventListener('click', function () {
@@ -2987,6 +4032,43 @@ try {
         if (quotaModal) {
           quotaModal.remove();
           announce('Kota uyarısı penceresi kapatıldı.');
+          return;
+        }
+        var studioModal = document.getElementById('yaktube-audio-studio-modal');
+        if (studioModal) {
+          stopSpectrumLoop();
+          studioModal.remove();
+          restoreFocusAfterModal();
+          announce('Ses Stüdyosu kapatıldı.');
+          return;
+        }
+        var queueDrawer = document.getElementById('yaktube-queue-drawer');
+        if (queueDrawer) {
+          queueDrawer.remove();
+          restoreFocusAfterModal();
+          announce('Çalma sırası penceresi kapatıldı.');
+          return;
+        }
+        var cmdPalette = document.getElementById('yaktube-command-palette');
+        if (cmdPalette) {
+          cmdPalette.remove();
+          restoreFocusAfterModal();
+          announce('Hızlı komut paleti kapatıldı.');
+          return;
+        }
+        var cockpitModal = document.getElementById('yaktube-server-cockpit-modal');
+        if (cockpitModal) {
+          cockpitModal.remove();
+          restoreFocusAfterModal();
+          announce('Sistem kokpiti kapatıldı.');
+          return;
+        }
+        var trPanel = document.getElementById('yaktube-transcript-panel');
+        if (trPanel) {
+          trPanel.remove();
+          isTranscriptPanelOpen = false;
+          restoreFocusAfterModal();
+          announce('Transkript paneli kapatıldı.');
           return;
         }
         var sleepModal = document.getElementById('yaktube-sleep-modal');
@@ -3059,10 +4141,20 @@ try {
         }
       }
 
-      // Search Open: Alt+S, Ctrl+K or '/' key (Turkish Q Shift+7)
+      // Command Palette: Alt+G or Ctrl+Shift+K
+      if (
+        (e.altKey && (e.key === 'g' || e.key === 'G')) ||
+        (e.ctrlKey && e.shiftKey && (e.key === 'k' || e.key === 'K'))
+      ) {
+        e.preventDefault();
+        openCommandPalette();
+        return;
+      }
+
+      // Search Open: Alt+S, Ctrl+K (without Shift) or '/' key (Turkish Q Shift+7)
       if (
         ((e.altKey && (e.key === 's' || e.key === 'S')) ||
-          (e.ctrlKey && (e.key === 'k' || e.key === 'K')) ||
+          (e.ctrlKey && !e.shiftKey && (e.key === 'k' || e.key === 'K')) ||
           e.key === '/') &&
         !isInputFocused()
       ) {
@@ -3089,6 +4181,27 @@ try {
       if (e.altKey && (e.key === 'c' || e.key === 'C') && !isInputFocused()) {
         e.preventDefault();
         openTranscriptPanel();
+        return;
+      }
+
+      // Live Audio Studio (EQ & %300 Boost): Alt+E
+      if (e.altKey && (e.key === 'e' || e.key === 'E') && !isInputFocused()) {
+        e.preventDefault();
+        openAudioStudioModal();
+        return;
+      }
+
+      // A-B Repeat Loop: Alt+B
+      if (e.altKey && (e.key === 'b' || e.key === 'B') && !isInputFocused()) {
+        e.preventDefault();
+        cycleAbLoop();
+        return;
+      }
+
+      // Personal Play Queue Drawer: Alt+R
+      if (e.altKey && (e.key === 'r' || e.key === 'R') && !isInputFocused()) {
+        e.preventDefault();
+        openPlayQueueDrawer();
         return;
       }
 
@@ -3360,7 +4473,88 @@ try {
       }
     }
 
-    function showModal(title, desc) {
+    var bgImportMinimized = false;
+    var activeBgImportState = null;
+
+    function updateBackgroundImportPill(state) {
+      activeBgImportState = state;
+      var pill = document.getElementById('yaktube-bg-import-pill');
+      if (!state || (!bgImportMinimized && state.status !== 'ready')) {
+        if (pill) pill.remove();
+        return;
+      }
+      if (!pill) {
+        pill = document.createElement('div');
+        pill.id = 'yaktube-bg-import-pill';
+        pill.className = 'yaktube-bg-import-pill';
+        pill.setAttribute('role', 'status');
+        pill.setAttribute('aria-live', 'polite');
+        document.body.appendChild(pill);
+      }
+      var safeTitle = escapeHtml(state.title || 'Video');
+      if (state.status === 'ready' && state.watchUrl) {
+        pill.classList.add('ready');
+        pill.innerHTML =
+          '<div class="yaktube-bg-import-text">✅ <strong>' +
+          safeTitle +
+          '</strong> izlemeye hazır!</div>' +
+          '<div class="yaktube-bg-import-actions">' +
+          '<a href="' +
+          escapeHtml(state.watchUrl) +
+          '" class="yaktube-bg-import-go-btn">▶️ Şimdi İzle</a>' +
+          '<button type="button" id="yaktube-bg-import-queue-btn" class="yaktube-bg-import-sub-btn">➕ Sıraya Ekle</button>' +
+          '<button type="button" id="yaktube-bg-import-dismiss-btn" class="yaktube-bg-import-close-btn" aria-label="Bildirimi kapat">✕</button>' +
+          '</div>';
+        pill.querySelector('#yaktube-bg-import-queue-btn').addEventListener('click', function () {
+          addToPlayQueue({
+            uuid: state.uuid || '',
+            title: state.title || 'Hazır Video',
+            channel: getInstanceName(),
+            localUrl: state.watchUrl,
+            url: state.watchUrl
+          });
+          bgImportMinimized = false;
+          pill.remove();
+        });
+        pill.querySelector('#yaktube-bg-import-dismiss-btn').addEventListener('click', function () {
+          bgImportMinimized = false;
+          pill.remove();
+        });
+      } else if (state.status === 'failed') {
+        pill.classList.remove('ready');
+        pill.innerHTML =
+          '<div class="yaktube-bg-import-text">⚠️ <strong>' +
+          safeTitle +
+          '</strong> aktarılamadı.</div>' +
+          '<button type="button" id="yaktube-bg-import-dismiss-btn" class="yaktube-bg-import-close-btn" aria-label="Hata bildirimini kapat">✕</button>';
+        pill.querySelector('#yaktube-bg-import-dismiss-btn').addEventListener('click', function () {
+          bgImportMinimized = false;
+          pill.remove();
+        });
+      } else {
+        pill.classList.remove('ready');
+        pill.innerHTML =
+          '<div class="yaktube-bg-import-text">📥 <strong>' +
+          safeTitle +
+          '</strong> — ' +
+          escapeHtml(state.progressLabel || 'Arka planda indiriliyor...') +
+          '</div>' +
+          '<div class="yaktube-bg-import-actions">' +
+          '<button type="button" id="yaktube-bg-import-expand-btn" class="yaktube-bg-import-sub-btn" aria-label="İndirme penceresini büyüt">↗️ Aç</button>' +
+          '</div>';
+        pill.querySelector('#yaktube-bg-import-expand-btn').addEventListener('click', function () {
+          bgImportMinimized = false;
+          pill.remove();
+          showModal(state.modalTitle || '📥 Video İndiriliyor...', state.modalDesc || 'Hazırlanıyor...', {
+            allowMinimize: true,
+            videoTitle: state.title
+          });
+        });
+      }
+    }
+
+    function showModal(title, desc, options) {
+      var opts = options || {};
       var overlay = document.getElementById('yaktube-import-modal');
       if (!overlay) {
         overlay = document.createElement('div');
@@ -3378,16 +4572,44 @@ try {
           '<p class="yaktube-modal-desc" id="yaktube-modal-desc">' +
           (desc || 'Seçtiğiniz video D: diskinize aktarılıyor...') +
           '</p>' +
+          '<div id="yaktube-modal-min-wrap" style="margin-top:16px; display:none; justify-content:center;">' +
+          '<button type="button" id="yaktube-modal-minimize-btn" class="yaktube-audio-action-btn" aria-label="İndirmeyi arka plana at ve gezinmeye devam et">⏬ Arka Plana At (Gezinmeye Devam Et)</button>' +
+          '</div>' +
           '</div>';
         document.body.appendChild(overlay);
+        var minBtn = overlay.querySelector('#yaktube-modal-minimize-btn');
+        if (minBtn) {
+          minBtn.addEventListener('click', function () {
+            bgImportMinimized = true;
+            overlay.style.display = 'none';
+            restoreFocusAfterModal();
+            updateBackgroundImportPill(
+              activeBgImportState || {
+                status: 'progress',
+                title: opts.videoTitle || 'Video',
+                progressLabel: 'İndiriliyor...'
+              }
+            );
+            announce('İndirme arka plana alındı. Hazır olduğunda size haber verilecek.');
+            showQuickToast('⏬ İndirme arka plana alındı');
+          });
+        }
       } else {
         var titleElem = document.getElementById('yaktube-modal-title');
         var descElem = document.getElementById('yaktube-modal-desc');
         if (titleElem) titleElem.innerText = title;
         if (descElem) descElem.innerText = desc;
-        overlay.style.display = 'flex';
+        if (!bgImportMinimized) {
+          overlay.style.display = 'flex';
+        }
       }
-      announce((title || '') + '. ' + (desc || ''), true);
+      var minWrap = document.getElementById('yaktube-modal-min-wrap');
+      if (minWrap) {
+        minWrap.style.display = opts.allowMinimize ? 'flex' : 'none';
+      }
+      if (!bgImportMinimized) {
+        announce((title || '') + '. ' + (desc || ''), true);
+      }
     }
 
     function hideModal() {
@@ -4270,11 +5492,23 @@ try {
           return;
         }
 
+        bgImportMinimized = false;
+        activeBgImportState = {
+          status: 'progress',
+          title: videoTitle || 'Video',
+          modalTitle: '[1/2] 📥 Video İndiriliyor...',
+          modalDesc:
+            (videoTitle ? '"' + videoTitle + '" ' : 'Video ') +
+            "YouTube'dan sunucunuza aktarılıyor. Lütfen bekleyin...",
+          progressLabel: 'Başlatılıyor...'
+        };
+        recordFocusBeforeModal();
         btn.disabled = true;
         btn.innerHTML = '⏳ Aktarılıyor...';
         showModal(
           '[1/2] 📥 Video İndiriliyor...',
-          (videoTitle ? '"' + videoTitle + '" ' : 'Video ') + "YouTube'dan sunucunuza aktarılıyor. Lütfen bekleyin..."
+          (videoTitle ? '"' + videoTitle + '" ' : 'Video ') + "YouTube'dan sunucunuza aktarılıyor. Lütfen bekleyin...",
+          { allowMinimize: true, videoTitle: videoTitle }
         );
 
         var headers = { 'Content-Type': 'application/json' };
@@ -4350,23 +5584,61 @@ try {
                 .then(function (sData) {
                   isRequestInFlight = false;
                   if (sData.isImporting) {
-                    showModal(
-                      '[1/2] 📥 Video İndiriliyor...',
-                      'Video yüksek hızla sunucuya indiriliyor (' + Math.round(attempts * 1.5) + ' sn)...'
-                    );
+                    var impSec = Math.round(attempts * 1.5);
+                    updateBackgroundImportPill({
+                      status: 'progress',
+                      title: videoTitle || 'Video',
+                      modalTitle: '[1/2] 📥 Video İndiriliyor...',
+                      modalDesc: 'Video yüksek hızla sunucuya indiriliyor (' + impSec + ' sn)...',
+                      progressLabel: 'İndiriliyor (' + impSec + ' sn)'
+                    });
+                    if (!bgImportMinimized) {
+                      showModal(
+                        '[1/2] 📥 Video İndiriliyor...',
+                        'Video yüksek hızla sunucuya indiriliyor (' + impSec + ' sn)...',
+                        { allowMinimize: true, videoTitle: videoTitle }
+                      );
+                    }
                   } else if (sData.isTranscoding) {
-                    showModal(
-                      '[2/2] ⚙️ Oynatıcı Hazırlanıyor...',
-                      'Video işleniyor ve yüksek kalite akış hazırlanıyor...'
-                    );
+                    updateBackgroundImportPill({
+                      status: 'progress',
+                      title: videoTitle || 'Video',
+                      modalTitle: '[2/2] ⚙️ Oynatıcı Hazırlanıyor...',
+                      modalDesc: 'Video işleniyor ve yüksek kalite akış hazırlanıyor...',
+                      progressLabel: 'İşleniyor...'
+                    });
+                    if (!bgImportMinimized) {
+                      showModal(
+                        '[2/2] ⚙️ Oynatıcı Hazırlanıyor...',
+                        'Video işleniyor ve yüksek kalite akış hazırlanıyor...',
+                        { allowMinimize: true, videoTitle: videoTitle }
+                      );
+                    }
                   }
 
                   if (sData.isPublished) {
                     clearInterval(pollInterval);
-                    showModal('🎉 Video Hazır!', 'Video kütüphanenize eklendi. Oynatıcı açılıyor...');
-                    setTimeout(function () {
-                      window.location.href = '/videos/watch/' + (sData.uuid || videoUuid);
-                    }, 400);
+                    var targetWatchUrl = '/videos/watch/' + (sData.uuid || videoUuid);
+                    if (bgImportMinimized) {
+                      btn.disabled = false;
+                      btn.innerHTML = '✅ Hazır';
+                      updateBackgroundImportPill({
+                        status: 'ready',
+                        uuid: sData.uuid || videoUuid,
+                        title: videoTitle || sData.name || 'Video',
+                        watchUrl: targetWatchUrl
+                      });
+                      announce(
+                        (videoTitle || 'Video') +
+                          ' hazır! Ekranın sağ altındaki Şimdi İzle veya Sıraya Ekle butonunu kullanabilirsiniz.',
+                        true
+                      );
+                    } else {
+                      showModal('🎉 Video Hazır!', 'Video kütüphanenize eklendi. Oynatıcı açılıyor...');
+                      setTimeout(function () {
+                        window.location.href = targetWatchUrl;
+                      }, 400);
+                    }
                   } else if (sData.isFailed) {
                     clearInterval(pollInterval);
                     btn.disabled = false;
@@ -4374,7 +5646,11 @@ try {
                     var failMsg =
                       sData.errorMessage ||
                       "Bu video şu anda YouTube'dan aktarılamadı. Lütfen tekrar deneyin veya başka bir video seçin.";
-                    showModal('⚠️ Video Aktarma Hatası', failMsg);
+                    if (bgImportMinimized) {
+                      updateBackgroundImportPill({ status: 'failed', title: videoTitle || 'Video' });
+                    } else {
+                      showModal('⚠️ Video Aktarma Hatası', failMsg);
+                    }
                     announce(failMsg, true);
                   }
                 })
@@ -4655,6 +5931,28 @@ try {
                 ' kanalı, Süre: ' +
                 durationText;
 
+              var ytQueueBtn = !isLive
+                ? '<button type="button" class="yaktube-queue-add-btn" data-id="' +
+                  escapeHtml(item.id || '') +
+                  '" data-uuid="' +
+                  escapeHtml((item.localVideo && item.localVideo.uuid) || '') +
+                  '" data-url="' +
+                  escapeHtml(item.url || '') +
+                  '" data-local-url="' +
+                  escapeHtml((item.localVideo && item.localVideo.url) || '') +
+                  '" data-title="' +
+                  escapeHtml(item.title || '') +
+                  '" data-channel="' +
+                  escapeHtml(item.channel || '') +
+                  '" data-dur="' +
+                  escapeHtml(durationText || '') +
+                  '" data-thumb="' +
+                  escapeHtml(item.thumbnail || '') +
+                  '" aria-label="' +
+                  escapeHtml(item.title) +
+                  ' videosunu çalma sırasına ekle">➕ Sıraya Ekle</button>'
+                : '';
+
               ytCardsHtml +=
                 '<div class="yaktube-card" role="article" tabindex="0" aria-label="' +
                 escapeHtml(cardLabel) +
@@ -4683,7 +5981,10 @@ try {
                 escapeHtml(item.channel) +
                 '</div>' +
                 '</div>' +
+                '<div class="yaktube-card-actions">' +
                 actionButton +
+                ytQueueBtn +
+                '</div>' +
                 '</div>' +
                 '</div>';
             });
@@ -4733,7 +6034,7 @@ try {
                 '">' +
                 '<a href="' +
                 escapeHtml(lWatchUrl) +
-                '" style="text-decoration:none; color:inherit; display:flex; flex-direction:column; height:100%;">' +
+                '" style="text-decoration:none; color:inherit;">' +
                 '<div class="yaktube-thumb-wrap">' +
                 '<img class="yaktube-thumb-img" src="' +
                 escapeHtml(lThumb) +
@@ -4744,8 +6045,11 @@ try {
                 escapeHtml(lDuration) +
                 '</span>' +
                 '</div>' +
+                '</a>' +
                 '<div class="yaktube-info">' +
-                '<div>' +
+                '<a href="' +
+                escapeHtml(lWatchUrl) +
+                '" style="text-decoration:none; color:inherit;">' +
                 '<span class="yaktube-badge" style="background: linear-gradient(135deg, #10b981 0%, #059669 100%); margin-bottom: 6px; display: inline-block;">✅ ' +
                 escapeHtml(getInstanceName()) +
                 "'da Mevcut</span>" +
@@ -4759,12 +6063,32 @@ try {
                 ' • ' +
                 escapeHtml(lViews) +
                 '</div>' +
-                '</div>' +
-                '<div class="yaktube-play-btn" style="margin-top:8px;">▶️ ' +
-                escapeHtml(getInstanceName()) +
-                "'dan Hemen İzle</div>" +
-                '</div>' +
                 '</a>' +
+                '<div class="yaktube-card-actions">' +
+                '<a href="' +
+                escapeHtml(lWatchUrl) +
+                '" class="yaktube-play-btn" style="text-decoration:none;">▶️ ' +
+                escapeHtml(getInstanceName()) +
+                "'dan İzle</a>" +
+                '<button type="button" class="yaktube-queue-add-btn" data-uuid="' +
+                escapeHtml(lItem.uuid || lItem.shortUUID || '') +
+                '" data-local-url="' +
+                escapeHtml(lWatchUrl) +
+                '" data-url="' +
+                escapeHtml(lWatchUrl) +
+                '" data-title="' +
+                escapeHtml(lItem.name) +
+                '" data-channel="' +
+                escapeHtml(lChannel) +
+                '" data-dur="' +
+                escapeHtml(lDuration) +
+                '" data-thumb="' +
+                escapeHtml(lThumb) +
+                '" aria-label="' +
+                escapeHtml(lItem.name) +
+                ' videosunu çalma sırasına ekle">➕ Sıraya Ekle</button>' +
+                '</div>' +
+                '</div>' +
                 '</div>';
             });
 
@@ -4824,6 +6148,24 @@ try {
               var videoUrl = e.currentTarget.getAttribute('data-url');
               var videoTitle = e.currentTarget.getAttribute('data-title');
               handleImport(videoUrl, e.currentTarget, videoTitle);
+            });
+          });
+
+          targetContainer.querySelectorAll('.yaktube-queue-add-btn').forEach(function (qBtn) {
+            qBtn.addEventListener('click', function (e) {
+              e.preventDefault();
+              e.stopPropagation();
+              var b = e.currentTarget;
+              addToPlayQueue({
+                id: b.getAttribute('data-id') || '',
+                uuid: b.getAttribute('data-uuid') || '',
+                url: b.getAttribute('data-url') || '',
+                localUrl: b.getAttribute('data-local-url') || '',
+                title: b.getAttribute('data-title') || '',
+                channel: b.getAttribute('data-channel') || '',
+                durationFormatted: b.getAttribute('data-dur') || '',
+                thumbnail: b.getAttribute('data-thumb') || ''
+              });
             });
           });
         }
@@ -5669,6 +7011,25 @@ try {
           openFullSearchModal('', true);
         });
       }
+
+      // 4. Quick Command Palette Trigger Button (⌘ Komutlar)
+      var cmdBtn = outerWrap.querySelector('.yaktube-cmd-palette-trigger-btn');
+      if (!cmdBtn) {
+        cmdBtn = document.createElement('button');
+        cmdBtn.type = 'button';
+        cmdBtn.className = 'yaktube-cmd-palette-trigger-btn';
+        cmdBtn.setAttribute('aria-label', 'Hızlı Komut Paleti (Alt+G veya Ctrl+Shift+K)');
+        cmdBtn.setAttribute('title', 'Hızlı Komut Paleti (Alt+G)');
+        cmdBtn.innerHTML = '⌘';
+
+        outerWrap.appendChild(cmdBtn);
+
+        cmdBtn.addEventListener('click', function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          openCommandPalette();
+        });
+      }
     }
 
     function injectSearchEnhancements() {
@@ -6097,6 +7458,10 @@ try {
 
     function playFirstSmartRecommendation(triggerSource) {
       clearUpNextOverlay();
+      var queuedNext = getNextQueueItem(true);
+      if (queuedNext) {
+        return playSpecificQueueItem(queuedNext);
+      }
       var nextItem = getFirstSmartRecommendation();
       if (!nextItem) {
         announce('Henüz sıradaki öneri hazır değil.');
@@ -6438,7 +7803,28 @@ try {
           escapeHtml(item.channel || '') +
           '</div>' +
           '</div>' +
+          '<div class="yaktube-card-actions">' +
           actionButton +
+          '<button type="button" class="yaktube-queue-add-btn" style="font-size:11px; padding:6px 8px;" data-id="' +
+          escapeHtml(item.id || '') +
+          '" data-uuid="' +
+          safeUuidAttr +
+          '" data-url="' +
+          escapeHtml(item.url || '') +
+          '" data-local-url="' +
+          escapeHtml((item.localVideo && item.localVideo.url) || '') +
+          '" data-title="' +
+          safeTitleAttr +
+          '" data-channel="' +
+          safeChannelAttr +
+          '" data-dur="' +
+          escapeHtml(item.durationFormatted || '') +
+          '" data-thumb="' +
+          escapeHtml(item.thumbnail || '') +
+          '" aria-label="' +
+          safeTitleAttr +
+          ' videosunu çalma sırasına ekle">➕ Sıra</button>' +
+          '</div>' +
           '</div>' +
           '</div>';
       });
@@ -6601,6 +7987,24 @@ try {
           }
           recordWatchedVideo(targetUuid, targetTitle, targetChannel, targetYtId);
           currentActiveVideoKey = null;
+        });
+      });
+
+      container.querySelectorAll('.yaktube-queue-add-btn').forEach(function (qBtn) {
+        qBtn.addEventListener('click', function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          var b = e.currentTarget;
+          addToPlayQueue({
+            id: b.getAttribute('data-id') || '',
+            uuid: b.getAttribute('data-uuid') || '',
+            url: b.getAttribute('data-url') || '',
+            localUrl: b.getAttribute('data-local-url') || '',
+            title: b.getAttribute('data-title') || '',
+            channel: b.getAttribute('data-channel') || '',
+            durationFormatted: b.getAttribute('data-dur') || '',
+            thumbnail: b.getAttribute('data-thumb') || ''
+          });
         });
       });
     }
@@ -6809,10 +8213,25 @@ try {
 
     function showPostVideoUpNextOverlay() {
       clearUpNextOverlay();
-      if (!cachedRelatedResults || cachedRelatedResults.length === 0) return;
+      var queuedPreview = getNextQueueItem(false);
+      if (!queuedPreview && (!cachedRelatedResults || cachedRelatedResults.length === 0)) return;
 
-      // Always pick the very first unwatched recommendation (#1 in Smart Recommendations)
-      var nextItem = getFirstSmartRecommendation();
+      // Priority: Personal Queue first, then #1 Smart Recommendation
+      var nextItem = queuedPreview
+        ? {
+            title: queuedPreview.title,
+            channel: queuedPreview.channel,
+            reasonBadge: '📋 Kişisel Çalma Sıranız',
+            thumbnail: queuedPreview.thumbnail,
+            url: queuedPreview.url,
+            isDownloaded: Boolean(queuedPreview.localUrl || queuedPreview.uuid),
+            localVideo: queuedPreview.localUrl
+              ? { url: queuedPreview.localUrl, uuid: queuedPreview.uuid }
+              : queuedPreview.uuid
+                ? { url: '/videos/watch/' + queuedPreview.uuid, uuid: queuedPreview.uuid }
+                : null
+          }
+        : getFirstSmartRecommendation();
       if (!nextItem) return;
 
       var isReadyLocal = !!(nextItem.isDownloaded && nextItem.localVideo && nextItem.localVideo.url);
@@ -7542,11 +8961,17 @@ try {
         videoState.lastPlayTime = Date.now();
         clearUpNextOverlay();
         updateMediaSessionMetadata(video);
+        try {
+          applyAudioStudioSettings(video, loadAudioStudioSettings(), false);
+        } catch (e) {}
       });
 
       video.addEventListener('ended', function () {
         videoState.hasPlayed = false;
         videoState.explicitlyPausedByClick = true;
+        try {
+          recordContinueWatchingProgress(video, true);
+        } catch (e) {}
         try {
           showPostVideoUpNextOverlay();
         } catch (e) {}
@@ -7554,6 +8979,17 @@ try {
 
       video.addEventListener('timeupdate', function () {
         updateMediaSessionPosition(video);
+        if (
+          abLoopState.active &&
+          abLoopState.a !== null &&
+          abLoopState.b !== null &&
+          video.currentTime >= abLoopState.b
+        ) {
+          video.currentTime = abLoopState.a;
+        }
+        try {
+          recordContinueWatchingProgress(video, false);
+        } catch (e) {}
         try {
           checkSmartPrefetchOnTimeUpdate(video);
         } catch (e) {}
@@ -7671,11 +9107,961 @@ try {
       } catch (e) {}
     }
 
-    // 10. Unified Debounced MutationObserver & Reactive SPA Engine (v1.5.0)
+    // ============================================================================
+    // 10. Continue Watching Shelf, Command Palette, Admin Cockpit & Portal Focus Rescue
+    // ============================================================================
+    var CONTINUE_WATCHING_KEY = 'yaktube_continue_watching_v1';
+    var lastContinueSaveTs = 0;
+    var cachedUserRoleId = null;
+    var roleFetchAttempted = false;
+
+    function checkCurrentUserRoleOnce() {
+      if (roleFetchAttempted) return Promise.resolve(cachedUserRoleId);
+      var token = null;
+      try {
+        token = localStorage.getItem('access_token');
+      } catch (e) {}
+      if (!token) return Promise.resolve(null);
+      roleFetchAttempted = true;
+      return fetch('/api/v1/users/me', {
+        headers: { Authorization: 'Bearer ' + token }
+      })
+        .then(function (r) {
+          return r.ok ? r.json() : null;
+        })
+        .then(function (u) {
+          if (u && u.role && typeof u.role.id === 'number') {
+            cachedUserRoleId = u.role.id;
+          }
+          return cachedUserRoleId;
+        })
+        .catch(function () {
+          return null;
+        });
+    }
+    try {
+      checkCurrentUserRoleOnce();
+    } catch (e) {}
+
+    function loadContinueWatchingList() {
+      try {
+        var raw = localStorage.getItem(CONTINUE_WATCHING_KEY);
+        var arr = raw ? JSON.parse(raw) : [];
+        return Array.isArray(arr) ? arr : [];
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function saveContinueWatchingList(list) {
+      try {
+        localStorage.setItem(CONTINUE_WATCHING_KEY, JSON.stringify((list || []).slice(0, 12)));
+      } catch (e) {}
+    }
+
+    function recordContinueWatchingProgress(video, isEnded) {
+      if (!video || !isWatchUrl() || isEmbedUrl()) return;
+      var slug = getActiveWatchVideoSlug();
+      if (!slug) return;
+
+      var now = Date.now();
+      if (!isEnded && now - lastContinueSaveTs < 4000) return;
+
+      var dur = Number(video.duration || 0);
+      var cur = Number(video.currentTime || 0);
+      if (!isFinite(dur) || dur < 30) return;
+
+      lastContinueSaveTs = now;
+      var ratio = cur / dur;
+      var list = loadContinueWatchingList();
+
+      if (isEnded || ratio >= 0.94) {
+        var pruned = list.filter(function (item) {
+          return item.slug !== slug;
+        });
+        if (pruned.length !== list.length) {
+          saveContinueWatchingList(pruned);
+        }
+        return;
+      }
+
+      if (cur < 5) return;
+
+      var titleEl = document.querySelector('h1.video-title, my-video-watch h1, .video-name, .title');
+      var title = (titleEl && titleEl.textContent.trim()) || document.title.replace(/\s*[-|]\s*YakTube.*$/i, '').trim();
+      if (!title) title = 'YakTube Videosu';
+
+      var chEl = document.querySelector('.video-info-channel-name, .channel-name, .actor-name');
+      var channel = (chEl && chEl.textContent.trim()) || getInstanceName();
+
+      var thumbMeta = document.querySelector('meta[property="og:image"]');
+      var thumbnail = video.poster || (thumbMeta && thumbMeta.content) || '/client/assets/images/default-thumbnail.jpg';
+
+      var entry = {
+        slug: slug,
+        url: '/videos/watch/' + slug,
+        startTime: Math.floor(cur),
+        duration: Math.floor(dur),
+        pct: Math.min(99, Math.max(2, Math.round(ratio * 100))),
+        title: title,
+        channel: channel,
+        thumbnail: thumbnail,
+        updatedAt: now
+      };
+
+      var next = [entry].concat(
+        list.filter(function (x) {
+          return x.slug !== slug;
+        })
+      );
+      saveContinueWatchingList(next);
+    }
+
+    function isHomeContinueShelfUrl() {
+      var p = (window.location.pathname || '').toLowerCase();
+      if (p.indexOf('/search') === 0 || p.indexOf('/videos/watch') === 0 || p.indexOf('/w/') === 0) {
+        return false;
+      }
+      return (
+        p === '/' ||
+        p === '' ||
+        p.indexOf('/videos/overview') === 0 ||
+        p.indexOf('/videos/trending') === 0 ||
+        p.indexOf('/videos/recently-added') === 0 ||
+        p.indexOf('/videos/local') === 0
+      );
+    }
+
+    function injectContinueWatchingShelf() {
+      if (!isHomeContinueShelfUrl()) {
+        var stray = document.getElementById('yaktube-continue-watching-shelf');
+        if (stray) stray.remove();
+        return;
+      }
+
+      var items = loadContinueWatchingList();
+      if (!items.length) {
+        var existingEmpty = document.getElementById('yaktube-continue-watching-shelf');
+        if (existingEmpty) existingEmpty.remove();
+        return;
+      }
+
+      var chipsBar = document.getElementById('yaktube-category-chips-bar');
+      var anchorTarget =
+        chipsBar ||
+        document.querySelector('my-video-filters-header, my-videos-list, my-video-overview, .main-col, main');
+      if (!anchorTarget) return;
+
+      var sig = items
+        .slice(0, 6)
+        .map(function (it) {
+          return it.slug + ':' + it.startTime;
+        })
+        .join('|');
+
+      var shelf = document.getElementById('yaktube-continue-watching-shelf');
+      if (shelf) {
+        var curSig = shelf.getAttribute('data-render-sig');
+        if (chipsBar && shelf.previousElementSibling !== chipsBar && chipsBar.parentElement) {
+          chipsBar.insertAdjacentElement('afterend', shelf);
+        }
+        if (curSig === sig) return;
+      } else {
+        shelf = document.createElement('section');
+        shelf.id = 'yaktube-continue-watching-shelf';
+        shelf.className = 'yaktube-continue-shelf';
+        shelf.setAttribute('aria-label', 'Kaldığın Yerden Devam Et');
+        if (chipsBar && chipsBar.parentElement) {
+          chipsBar.insertAdjacentElement('afterend', shelf);
+        } else if (anchorTarget.parentElement) {
+          anchorTarget.parentElement.insertBefore(shelf, anchorTarget);
+        }
+      }
+
+      shelf.setAttribute('data-render-sig', sig);
+      var visibleItems = items.slice(0, 6);
+      var cardsHtml = visibleItems
+        .map(function (it) {
+          var resumeUrl = it.url + '?start=' + it.startTime + 's';
+          var remaining = Math.max(0, (it.duration || 0) - (it.startTime || 0));
+          return (
+            '<article class="yaktube-continue-card" aria-label="' +
+            escapeHtml(it.title + ', kalan süre ' + formatClockShort(remaining)) +
+            '">' +
+            '<a href="' +
+            escapeHtml(resumeUrl) +
+            '" class="yaktube-continue-thumb-link">' +
+            '<img src="' +
+            escapeHtml(it.thumbnail || '/client/assets/images/default-thumbnail.jpg') +
+            '" alt="" loading="lazy" onerror="this.src=\'/client/assets/images/default-thumbnail.jpg\'" />' +
+            '<span class="yaktube-continue-badge">⏯️ ' +
+            escapeHtml(formatClockShort(it.startTime)) +
+            ' / ' +
+            escapeHtml(formatClockShort(it.duration)) +
+            '</span>' +
+            '<div class="yaktube-continue-progress"><div style="width:' +
+            it.pct +
+            '%;"></div></div>' +
+            '</a>' +
+            '<div class="yaktube-continue-body">' +
+            '<a href="' +
+            escapeHtml(resumeUrl) +
+            '" class="yaktube-continue-title">' +
+            escapeHtml(it.title) +
+            '</a>' +
+            '<div class="yaktube-continue-sub">' +
+            escapeHtml(it.channel || getInstanceName()) +
+            '</div>' +
+            '<div class="yaktube-continue-actions">' +
+            '<a href="' +
+            escapeHtml(resumeUrl) +
+            '" class="yaktube-continue-resume-btn">▶️ Devam Et</a>' +
+            '<button type="button" class="yaktube-queue-add-btn yaktube-cw-queue-btn" data-slug="' +
+            escapeHtml(it.slug) +
+            '" title="Sıraya Ekle" aria-label="' +
+            escapeHtml(it.title) +
+            ' videosunu sıraya ekle">➕</button>' +
+            '<button type="button" class="yaktube-cw-remove-btn" data-slug="' +
+            escapeHtml(it.slug) +
+            '" title="Geçmişten Kaldır" aria-label="' +
+            escapeHtml(it.title) +
+            ' kaydını kaldır">✕</button>' +
+            '</div>' +
+            '</div>' +
+            '</article>'
+          );
+        })
+        .join('');
+
+      shelf.innerHTML =
+        '<div class="yaktube-continue-header">' +
+        '<h3>⏯️ Kaldığın Yerden Devam Et</h3>' +
+        '<button type="button" id="yaktube-cw-clear-all" class="yaktube-shortcuts-btn" style="font-size:12px;">🧹 Rafı Temizle</button>' +
+        '</div>' +
+        '<div class="yaktube-continue-grid">' +
+        cardsHtml +
+        '</div>';
+
+      var clearAllBtn = shelf.querySelector('#yaktube-cw-clear-all');
+      if (clearAllBtn) {
+        clearAllBtn.addEventListener('click', function () {
+          saveContinueWatchingList([]);
+          shelf.remove();
+          announce('Kaldığın yerden devam et rafı temizlendi.');
+        });
+      }
+
+      shelf.querySelectorAll('.yaktube-cw-remove-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var targetSlug = btn.getAttribute('data-slug');
+          var next = loadContinueWatchingList().filter(function (x) {
+            return x.slug !== targetSlug;
+          });
+          saveContinueWatchingList(next);
+          injectContinueWatchingShelf();
+          announce('Kayıt kaldırıldı.');
+        });
+      });
+
+      shelf.querySelectorAll('.yaktube-cw-queue-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var targetSlug = btn.getAttribute('data-slug');
+          var found = loadContinueWatchingList().find(function (x) {
+            return x.slug === targetSlug;
+          });
+          if (found) {
+            addToPlayQueue({
+              uuid: found.slug,
+              localUrl: found.url + '?start=' + found.startTime + 's',
+              url: found.url,
+              title: found.title,
+              channel: found.channel,
+              durationFormatted: formatClockShort(found.duration),
+              thumbnail: found.thumbnail
+            });
+          }
+        });
+      });
+    }
+
+    function openServerCockpitModal() {
+      var existing = document.getElementById('yaktube-server-cockpit-modal');
+      if (existing) {
+        existing.remove();
+        restoreFocusAfterModal();
+        announce('Yönetici sistem kokpiti kapatıldı.');
+        return;
+      }
+
+      var token = null;
+      try {
+        token = localStorage.getItem('access_token');
+      } catch (e) {}
+
+      recordFocusBeforeModal();
+      var modal = document.createElement('div');
+      modal.id = 'yaktube-server-cockpit-modal';
+      modal.className = 'yaktube-feature-modal-backdrop';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-labelledby', 'yaktube-cockpit-title');
+
+      modal.innerHTML =
+        '<div class="yaktube-feature-modal yaktube-cockpit-modal">' +
+        '<div class="yaktube-feature-modal-header">' +
+        '<h3 id="yaktube-cockpit-title">🚀 YakTube Yönetici Sistem Kokpiti</h3>' +
+        '<button type="button" id="yaktube-cockpit-close" class="yaktube-voice-modal-close-btn" aria-label="Sistem kokpitini kapat">✕</button>' +
+        '</div>' +
+        '<div id="yaktube-cockpit-body" style="padding:18px 0; text-align:center; color:#cbd5e1;">⏳ Sunucu verileri alınıyor...</div>' +
+        '</div>';
+
+      document.body.appendChild(modal);
+
+      function closeCockpit() {
+        modal.remove();
+        restoreFocusAfterModal();
+        announce('Sistem kokpiti kapatıldı.');
+      }
+
+      modal.querySelector('#yaktube-cockpit-close').addEventListener('click', closeCockpit);
+      modal.addEventListener('click', function (e) {
+        if (e.target === modal) closeCockpit();
+      });
+
+      function formatUptimeTR(sec) {
+        var s = Math.max(0, Math.floor(Number(sec || 0)));
+        var d = Math.floor(s / 86400);
+        var h = Math.floor((s % 86400) / 3600);
+        var m = Math.floor((s % 3600) / 60);
+        return (d > 0 ? d + 'g ' : '') + h + 's ' + m + 'dk';
+      }
+
+      function loadCockpitData() {
+        var bodyEl = modal.querySelector('#yaktube-cockpit-body');
+        if (!bodyEl) return;
+        var hdrs = token ? { Authorization: 'Bearer ' + token } : {};
+        fetch('/plugins/yaktube-server/router/server-cockpit', { headers: hdrs })
+          .then(function (r) {
+            return r.json();
+          })
+          .then(function (data) {
+            if (!document.body.contains(modal)) return;
+            if (!data || !data.ok) {
+              bodyEl.innerHTML =
+                '<div style="color:#fca5a5; padding:14px;">⚠️ ' +
+                escapeHtml((data && data.error) || 'Kokpit verisi alınamadı (Yönetici oturumu gerekli).') +
+                '</div>';
+              return;
+            }
+            var stDisk = data.disks && data.disks.storage;
+            var cache = data.cache || {};
+            var vids = data.videos || {};
+            var imps = data.imports || {};
+            var proc = data.process || {};
+
+            var issuesHtml = '';
+            if (Array.isArray(data.recentIssues) && data.recentIssues.length) {
+              issuesHtml =
+                '<div class="yaktube-cockpit-section-title">📋 Aktif / Son İşlemler &amp; Durumlar</div>' +
+                '<ul class="yaktube-cockpit-issues">' +
+                data.recentIssues
+                  .map(function (it) {
+                    var lbl = it.state === 2 ? '⚙️ İşleniyor' : it.state === 3 ? '📥 İndiriliyor' : '⚠️ Hata';
+                    return (
+                      '<li><span><strong>' +
+                      lbl +
+                      '</strong> ' +
+                      escapeHtml(it.name || '') +
+                      '</span>' +
+                      (it.importError
+                        ? '<small style="color:#fda4af;">' +
+                          escapeHtml(String(it.importError).slice(0, 70)) +
+                          '</small>'
+                        : '') +
+                      '</li>'
+                    );
+                  })
+                  .join('') +
+                '</ul>';
+            }
+
+            bodyEl.innerHTML =
+              '<div class="yaktube-cockpit-grid">' +
+              '<div class="yaktube-cockpit-card">' +
+              '<div class="yaktube-cockpit-label">💾 Medya Diski</div>' +
+              '<div class="yaktube-cockpit-val">' +
+              (stDisk ? stDisk.freeGB + ' GB Boş' : 'Bilinmiyor') +
+              '</div>' +
+              '<div class="yaktube-cockpit-sub">' +
+              (stDisk ? stDisk.totalGB + ' GB Toplam (%' + stDisk.usedPct + ' dolu)' : '') +
+              '</div>' +
+              '</div>' +
+              '<div class="yaktube-cockpit-card">' +
+              '<div class="yaktube-cockpit-label">🎬 Yerel Kütüphane</div>' +
+              '<div class="yaktube-cockpit-val">' +
+              (vids.publishedLocal || 0) +
+              ' Video</div>' +
+              '<div class="yaktube-cockpit-sub">' +
+              (vids.totalHoursLocal || 0) +
+              ' saat • +' +
+              (vids.remoteVideos || 0) +
+              ' Fediverse</div>' +
+              '</div>' +
+              '<div class="yaktube-cockpit-card">' +
+              '<div class="yaktube-cockpit-label">⚙️ İşlem Kuyruğu</div>' +
+              '<div class="yaktube-cockpit-val">' +
+              ((vids.transcoding || 0) + (vids.importing || 0)) +
+              ' Aktif</div>' +
+              '<div class="yaktube-cockpit-sub">' +
+              (imps.processing || 0) +
+              ' indirme • ' +
+              (vids.transcoding || 0) +
+              ' transcode</div>' +
+              '</div>' +
+              '<div class="yaktube-cockpit-card">' +
+              '<div class="yaktube-cockpit-label">🧹 Fediverse &amp; Transkript Önbelleği</div>' +
+              '<div class="yaktube-cockpit-val">' +
+              (cache.totalSizeMB || 0) +
+              ' MB</div>' +
+              '<div class="yaktube-cockpit-sub">' +
+              (cache.totalFiles || 0) +
+              ' dosya • ' +
+              (cache.transcriptCacheCount || 0) +
+              ' transkript</div>' +
+              '</div>' +
+              '<div class="yaktube-cockpit-card">' +
+              '<div class="yaktube-cockpit-label">🖥️ Sunucu Süreci</div>' +
+              '<div class="yaktube-cockpit-val">' +
+              (proc.rssMB || 0) +
+              ' MB RAM</div>' +
+              '<div class="yaktube-cockpit-sub">Çalışma: ' +
+              formatUptimeTR(proc.uptimeSeconds) +
+              ' • ' +
+              escapeHtml(proc.nodeVersion || '') +
+              '</div>' +
+              '</div>' +
+              '</div>' +
+              issuesHtml +
+              '<div class="yaktube-cockpit-actions">' +
+              '<button type="button" id="yaktube-cockpit-refresh" class="yaktube-audio-action-btn">🔄 Yenile</button>' +
+              '<button type="button" id="yaktube-cockpit-clean-cache" class="yaktube-audio-action-btn">🧹 Uzak Önbelleği Temizle</button>' +
+              '<button type="button" id="yaktube-cockpit-clean-failed" class="yaktube-audio-action-btn" ' +
+              ((data.cleanableFailedCount || 0) > 0 ? '' : 'disabled') +
+              '>🗑️ Hatalı Kalıntıları Sil (' +
+              (data.cleanableFailedCount || 0) +
+              ')</button>' +
+              '</div>';
+
+            bodyEl.querySelector('#yaktube-cockpit-refresh').addEventListener('click', function () {
+              loadCockpitData();
+              announce('Sistem kokpiti yenilendi.');
+            });
+            bodyEl.querySelector('#yaktube-cockpit-clean-cache').addEventListener('click', function (ev) {
+              var b = ev.currentTarget;
+              b.disabled = true;
+              fetch('/plugins/yaktube-server/router/clean-cache', {
+                method: 'POST',
+                headers: Object.assign({ 'Content-Type': 'application/json' }, hdrs),
+                body: JSON.stringify({ forceAll: true })
+              })
+                .then(function (r) {
+                  return r.json();
+                })
+                .then(function (res) {
+                  showQuickToast(
+                    '🧹 ' + (res.deletedCount || 0) + ' önbellek dosyası temizlendi (' + (res.freedMB || 0) + ' MB)'
+                  );
+                  announce((res.deletedCount || 0) + ' önbellek dosyası temizlendi.');
+                  loadCockpitData();
+                })
+                .catch(function () {
+                  b.disabled = false;
+                });
+            });
+            bodyEl.querySelector('#yaktube-cockpit-clean-failed').addEventListener('click', function (ev) {
+              var b = ev.currentTarget;
+              b.disabled = true;
+              fetch('/plugins/yaktube-server/router/cleanup-failed-imports', {
+                method: 'POST',
+                headers: Object.assign({ 'Content-Type': 'application/json' }, hdrs),
+                body: '{}'
+              })
+                .then(function (r) {
+                  return r.json();
+                })
+                .then(function (res) {
+                  showQuickToast('🗑️ ' + (res.message || 'Temizlendi'));
+                  announce(res.message || 'Kalıntılar temizlendi.');
+                  loadCockpitData();
+                })
+                .catch(function () {
+                  b.disabled = false;
+                });
+            });
+          })
+          .catch(function () {
+            if (bodyEl) bodyEl.innerHTML = '<div style="color:#fca5a5;">⚠️ Sunucuya ulaşılamadı.</div>';
+          });
+      }
+
+      loadCockpitData();
+      trapFocusInModal(modal);
+      announce('YakTube yönetici sistem kokpiti açıldı.');
+    }
+
+    function openCommandPalette() {
+      var existing = document.getElementById('yaktube-command-palette');
+      if (existing) {
+        existing.remove();
+        restoreFocusAfterModal();
+        announce('Hızlı komut paleti kapatıldı.');
+        return;
+      }
+
+      recordFocusBeforeModal();
+      var onWatch = isWatchUrl();
+      var commands = [];
+
+      if (onWatch) {
+        commands.push(
+          {
+            id: 'studio',
+            label: '🎛️ Canlı Ses Stüdyosu (EQ & %300 Güç)',
+            hint: 'Alt+E',
+            run: openAudioStudioModal
+          },
+          {
+            id: 'ab',
+            label: '🔂 A-B Tekrar Döngüsü İşaretle / Kapat',
+            hint: 'Alt+B',
+            run: cycleAbLoop
+          },
+          {
+            id: 'transcript',
+            label: '📜 Akıllı Transkript & Bölümler Paneli',
+            hint: 'Alt+C',
+            run: openTranscriptPanel
+          },
+          {
+            id: 'audio-only',
+            label: '📻 Yalnızca Ses & Ekran Karartma Modu',
+            hint: 'Alt+O',
+            run: toggleAudioOnlyMode
+          },
+          {
+            id: 'next',
+            label: '⏭️ Sıradaki Videoyu Oynat',
+            hint: 'Shift+N',
+            run: function () {
+              playFirstSmartRecommendation('cmd-palette');
+            }
+          },
+          {
+            id: 'share',
+            label: '🔗 Zaman Damgalı Temiz Paylaşım',
+            hint: 'Alt+S',
+            run: openCleanShareModal
+          },
+          {
+            id: 'qr',
+            label: '📱 Telefonda Devam Et (QR Kod)',
+            hint: 'Alt+Q',
+            run: openPhoneTransferModal
+          },
+          {
+            id: 'sleep',
+            label: '⏱️ Uyku Zamanlayıcısı',
+            hint: 'Alt+U',
+            run: openSleepTimerModal
+          },
+          {
+            id: 'info',
+            label: '📊 Video Bilgisi ve İstatistikler',
+            hint: 'Alt+I',
+            run: showQuickVideoInfo
+          }
+        );
+      }
+
+      commands.push(
+        {
+          id: 'queue',
+          label: '📋 Kişisel Çalma Sırası (' + loadPlayQueue().length + ' video)',
+          hint: 'Alt+R',
+          run: openPlayQueueDrawer
+        },
+        {
+          id: 'search',
+          label: '🔍 Canlı YouTube & YakTube Araması',
+          hint: 'Ctrl+K veya /',
+          run: function () {
+            openFullSearchModal('', false);
+          }
+        },
+        {
+          id: 'voice',
+          label: '🎙️ Sesli Arama Başlat',
+          hint: 'Shift+V',
+          run: function () {
+            openFullSearchModal('', true);
+          }
+        },
+        {
+          id: 'home',
+          label: '🏠 Ana Sayfa (Keşfet)',
+          hint: 'Sayfa',
+          run: function () {
+            window.location.href = '/videos/overview';
+          }
+        },
+        {
+          id: 'trending',
+          label: '🔥 Popüler Videolar',
+          hint: 'Sayfa',
+          run: function () {
+            window.location.href = '/videos/trending';
+          }
+        },
+        {
+          id: 'recent',
+          label: '🆕 Son Eklenen Videolar',
+          hint: 'Sayfa',
+          run: function () {
+            window.location.href = '/videos/recently-added';
+          }
+        },
+        {
+          id: 'subs',
+          label: '📺 Aboneliklerim / Kitaplığım',
+          hint: 'Sayfa',
+          run: function () {
+            window.location.href = '/my-library/subscriptions';
+          }
+        },
+        {
+          id: 'shortcuts',
+          label: '⌨️ Klavye Kısayolları Kılavuzu',
+          hint: 'Alt+H / F1',
+          run: toggleShortcutsModal
+        }
+      );
+
+      if (cachedUserRoleId === 0) {
+        commands.push({
+          id: 'cockpit',
+          label: '🚀 Yönetici Sistem Kokpiti & Bakım',
+          hint: 'Yönetici',
+          run: openServerCockpitModal
+        });
+      }
+
+      var modal = document.createElement('div');
+      modal.id = 'yaktube-command-palette';
+      modal.className = 'yaktube-feature-modal-backdrop';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-labelledby', 'yaktube-cmd-heading');
+
+      modal.innerHTML =
+        '<div class="yaktube-feature-modal yaktube-cmd-modal">' +
+        '<div class="yaktube-feature-modal-header">' +
+        '<h3 id="yaktube-cmd-heading">⌘ YakTube Hızlı Komut Paleti</h3>' +
+        '<button type="button" id="yaktube-cmd-close" class="yaktube-voice-modal-close-btn" aria-label="Komut paletini kapat">✕</button>' +
+        '</div>' +
+        '<input type="text" id="yaktube-cmd-input" class="yaktube-cmd-input" placeholder="Bir eylem, araç veya sayfa yazın (örn: ses, sıra, kokpit, altyazı)..." aria-label="Komut filtrele" aria-controls="yaktube-cmd-list" />' +
+        '<ul id="yaktube-cmd-list" class="yaktube-cmd-list" role="listbox" aria-label="Kullanılabilir komutlar"></ul>' +
+        '</div>';
+
+      document.body.appendChild(modal);
+
+      var inp = modal.querySelector('#yaktube-cmd-input');
+      var listEl = modal.querySelector('#yaktube-cmd-list');
+      var filtered = commands.slice();
+      var selectedIdx = 0;
+
+      function closePalette() {
+        modal.remove();
+        restoreFocusAfterModal();
+      }
+
+      function executeCommand(cmd) {
+        if (!cmd) return;
+        modal.remove();
+        setTimeout(function () {
+          cmd.run();
+        }, 20);
+      }
+
+      function renderCommands() {
+        if (!filtered.length) {
+          listEl.innerHTML = '<li class="yaktube-cmd-empty">Eşleşen komut bulunamadı.</li>';
+          return;
+        }
+        listEl.innerHTML = filtered
+          .map(function (c, i) {
+            return (
+              '<li role="option" id="yaktube-cmd-opt-' +
+              i +
+              '" class="yaktube-cmd-item ' +
+              (i === selectedIdx ? 'selected' : '') +
+              '" aria-selected="' +
+              (i === selectedIdx ? 'true' : 'false') +
+              '" data-idx="' +
+              i +
+              '">' +
+              '<span>' +
+              escapeHtml(c.label) +
+              '</span>' +
+              '<span class="yaktube-kbd">' +
+              escapeHtml(c.hint) +
+              '</span>' +
+              '</li>'
+            );
+          })
+          .join('');
+        inp.setAttribute('aria-activedescendant', 'yaktube-cmd-opt-' + selectedIdx);
+        listEl.querySelectorAll('.yaktube-cmd-item').forEach(function (el) {
+          el.addEventListener('click', function () {
+            var idx = parseInt(el.getAttribute('data-idx'), 10);
+            executeCommand(filtered[idx]);
+          });
+        });
+      }
+
+      modal.querySelector('#yaktube-cmd-close').addEventListener('click', closePalette);
+      modal.addEventListener('click', function (e) {
+        if (e.target === modal) closePalette();
+      });
+
+      inp.addEventListener('input', function () {
+        var q = (inp.value || '').toLocaleLowerCase('tr').trim();
+        filtered = q
+          ? commands.filter(function (c) {
+              return c.label.toLocaleLowerCase('tr').indexOf(q) !== -1;
+            })
+          : commands.slice();
+        selectedIdx = 0;
+        renderCommands();
+      });
+
+      inp.addEventListener('keydown', function (e) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          if (filtered.length) {
+            selectedIdx = (selectedIdx + 1) % filtered.length;
+            renderCommands();
+            var sel = document.getElementById('yaktube-cmd-opt-' + selectedIdx);
+            if (sel) sel.scrollIntoView({ block: 'nearest' });
+          }
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (filtered.length) {
+            selectedIdx = (selectedIdx - 1 + filtered.length) % filtered.length;
+            renderCommands();
+            var selUp = document.getElementById('yaktube-cmd-opt-' + selectedIdx);
+            if (selUp) selUp.scrollIntoView({ block: 'nearest' });
+          }
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          executeCommand(filtered[selectedIdx]);
+        }
+      });
+
+      renderCommands();
+      setTimeout(function () {
+        inp.focus();
+      }, 30);
+      announce('Hızlı komut paleti açıldı. ' + commands.length + ' komut hazır.');
+    }
+
+    // PeerTube Portal / Bottom-of-Body Popover / Dropdown Automatic Focus Rescue Engine
+    var portalRescueInitialized = false;
+    function initPortalFocusRescue() {
+      if (portalRescueInitialized || typeof MutationObserver !== 'function') return;
+      portalRescueInitialized = true;
+
+      var lastTriggerEl = null;
+      var lastTriggerTime = 0;
+      var activePortalEntry = null;
+      var rescuedSet = typeof WeakSet === 'function' ? new WeakSet() : null;
+      var pendingTimer = null;
+
+      var PORTAL_SELECTOR =
+        'ngb-popover-window, ngb-modal-window, .cdk-overlay-pane, .dropdown-menu.show, .popover.show, [role="menu"], [role="dialog"], [role="listbox"]';
+
+      function isYakTubeElement(el) {
+        if (!el || !el.nodeType || el.nodeType !== 1) return false;
+        if (el.id && el.id.indexOf('yaktube-') === 0) return true;
+        return Boolean(el.closest && el.closest('[id^="yaktube-"]'));
+      }
+
+      function isIgnoredPassiveOverlay(el) {
+        if (!el || !el.matches) return true;
+        return el.matches('ngb-tooltip-window, .toast, .toast-container, [role="alert"], [role="status"], .alert');
+      }
+
+      function isElementVisibleForFocus(el) {
+        if (!el || !document.body.contains(el)) return false;
+        if (el.disabled || el.getAttribute('aria-hidden') === 'true') return false;
+        var st = window.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        var rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      }
+
+      function findFirstPortalFocusTarget(portal) {
+        var candidates = portal.querySelectorAll(
+          '[autofocus], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [role="menuitem"]:not([disabled]), [role="option"]:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+        );
+        for (var i = 0; i < candidates.length; i++) {
+          if (isElementVisibleForFocus(candidates[i])) return candidates[i];
+        }
+        return null;
+      }
+
+      function rescuePortalFocus(portal) {
+        if (!portal || isYakTubeElement(portal) || isIgnoredPassiveOverlay(portal)) return;
+        if (rescuedSet && rescuedSet.has(portal)) return;
+        if (!isElementVisibleForFocus(portal)) return;
+        if (portal.contains(document.activeElement)) return;
+        if (Date.now() - lastTriggerTime > 1500) return;
+
+        var target = findFirstPortalFocusTarget(portal);
+        if (!target) {
+          if (!portal.hasAttribute('tabindex')) {
+            portal.setAttribute('tabindex', '-1');
+          }
+          target = portal;
+        }
+
+        if (rescuedSet) rescuedSet.add(portal);
+        activePortalEntry = {
+          portal: portal,
+          trigger: lastTriggerEl && document.body.contains(lastTriggerEl) ? lastTriggerEl : null
+        };
+
+        try {
+          target.focus({ preventScroll: false });
+        } catch (e) {
+          try {
+            target.focus();
+          } catch (e2) {}
+        }
+
+        var headingEl = portal.querySelector('h1, h2, h3, h4, .popover-header, .modal-title');
+        var labelTxt =
+          (headingEl && headingEl.textContent.trim()) || portal.getAttribute('aria-label') || 'Açılır menü';
+        announce(labelTxt + ' açıldı.');
+      }
+
+      function captureTrigger(e) {
+        var t = e.target;
+        if (!t || !t.closest || isYakTubeElement(t)) return;
+        var interactive = t.closest(
+          'button, [role="button"], a, [aria-haspopup], [ngbDropdownToggle], [aria-expanded], summary, .action-button, .more-button'
+        );
+        if (interactive) {
+          lastTriggerEl = interactive;
+          lastTriggerTime = Date.now();
+        }
+      }
+
+      document.addEventListener('pointerdown', captureTrigger, true);
+      document.addEventListener(
+        'keydown',
+        function (e) {
+          if (e.key === 'Enter' || e.key === ' ') {
+            captureTrigger(e);
+          }
+        },
+        true
+      );
+
+      var portalObserver = new MutationObserver(function (mutations) {
+        if (activePortalEntry) {
+          var pStillOpen =
+            document.body.contains(activePortalEntry.portal) && isElementVisibleForFocus(activePortalEntry.portal);
+          if (!pStillOpen) {
+            if (rescuedSet) rescuedSet.delete(activePortalEntry.portal);
+            var trig = activePortalEntry.trigger;
+            activePortalEntry = null;
+            if (
+              trig &&
+              document.body.contains(trig) &&
+              (!document.activeElement || document.activeElement === document.body)
+            ) {
+              try {
+                trig.focus();
+              } catch (e) {}
+            }
+          }
+        }
+
+        if (Date.now() - lastTriggerTime > 1500) return;
+
+        var candidatePortal = null;
+        for (var i = 0; i < mutations.length; i++) {
+          var m = mutations[i];
+          if (m.type === 'childList' && m.addedNodes && m.addedNodes.length) {
+            for (var j = 0; j < m.addedNodes.length; j++) {
+              var n = m.addedNodes[j];
+              if (!n || n.nodeType !== 1 || isYakTubeElement(n)) continue;
+              if (n.matches && n.matches(PORTAL_SELECTOR)) {
+                candidatePortal = n;
+              } else if (n.querySelector) {
+                var inner = n.querySelector(PORTAL_SELECTOR);
+                if (inner && !isYakTubeElement(inner)) candidatePortal = inner;
+              }
+            }
+          } else if (m.type === 'attributes' && m.target && m.target.nodeType === 1 && !isYakTubeElement(m.target)) {
+            if (m.target.matches && m.target.matches(PORTAL_SELECTOR)) {
+              candidatePortal = m.target;
+            } else if (m.attributeName === 'aria-expanded' && m.target.getAttribute('aria-expanded') === 'true') {
+              var ctrlId = m.target.getAttribute('aria-controls');
+              if (ctrlId) {
+                var ctrlEl = document.getElementById(ctrlId);
+                if (ctrlEl && !isYakTubeElement(ctrlEl)) candidatePortal = ctrlEl;
+              }
+              if (!candidatePortal && m.target.parentElement) {
+                var sibMenu = m.target.parentElement.querySelector('.dropdown-menu.show, [role="menu"]');
+                if (sibMenu && !isYakTubeElement(sibMenu)) candidatePortal = sibMenu;
+              }
+            }
+          }
+        }
+
+        if (candidatePortal) {
+          if (pendingTimer) clearTimeout(pendingTimer);
+          pendingTimer = setTimeout(function () {
+            pendingTimer = null;
+            rescuePortalFocus(candidatePortal);
+          }, 45);
+        }
+      });
+
+      if (document.body) {
+        portalObserver.observe(document.body, {
+          childList: true,
+          attributes: true,
+          attributeFilter: ['class', 'aria-expanded', 'hidden'],
+          subtree: true
+        });
+      }
+    }
+
+    // 10b. Unified Debounced MutationObserver & Reactive SPA Engine (v1.5.0)
     var unifiedTimer = null;
     function runUnifiedCycle(isNav) {
       try {
         if (checkPendingPostLoginRedirect()) return;
+      } catch (e) {}
+
+      try {
+        checkCurrentUserRoleOnce();
+      } catch (e) {}
+
+      try {
+        initPortalFocusRescue();
       } catch (e) {}
 
       try {
@@ -7700,6 +10086,10 @@ try {
       } catch (e) {}
 
       try {
+        injectContinueWatchingShelf();
+      } catch (e) {}
+
+      try {
         injectSkipToCategoriesLink();
       } catch (e) {}
 
@@ -7717,6 +10107,10 @@ try {
 
       try {
         checkAndInjectWatchPageComments();
+      } catch (e) {}
+
+      try {
+        syncQueueCountersUI();
       } catch (e) {}
 
       try {
@@ -7751,6 +10145,9 @@ try {
     // SPA Navigation Handler
     function onLocationChange() {
       currentActiveVideoKey = null;
+      try {
+        clearAbLoop(false);
+      } catch (e) {}
       scheduleUnifiedCycle(true);
       setTimeout(function () {
         scheduleUnifiedCycle(false, 0);
