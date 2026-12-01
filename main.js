@@ -3228,27 +3228,6 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
       ytInfo && ytInfo.automatic_captions && typeof ytInfo.automatic_captions === 'object'
         ? ytInfo.automatic_captions
         : {};
-    const availableLanguages = [];
-    const collectLangs = (mapObj, isAuto) => {
-      for (const code of Object.keys(mapObj)) {
-        if (!code || code === 'live_chat') continue;
-        const tracks = mapObj[code];
-        if (!Array.isArray(tracks) || tracks.length === 0) continue;
-        availableLanguages.push({
-          code,
-          name: tracks[0].name || code,
-          auto: isAuto
-        });
-      }
-    };
-    collectLangs(manual, false);
-    collectLangs(auto, true);
-
-    const priorityLangs = [];
-    for (const candidate of [preferredLang, 'tr', videoLang, 'en', 'en-US', 'en-GB']) {
-      const c = candidate ? String(candidate).trim().toLowerCase() : '';
-      if (c && !priorityLangs.includes(c)) priorityLangs.push(c);
-    }
 
     const pickFormat = tracks => {
       for (const ext of ['json3', 'vtt', 'srt']) {
@@ -3258,26 +3237,94 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
       return tracks.find(t => t && t.url) || null;
     };
 
-    const pickFromMap = (mapObj, isAuto) => {
-      const keys = Object.keys(mapObj).filter(
-        k => k && k !== 'live_chat' && Array.isArray(mapObj[k]) && mapObj[k].length
-      );
-      if (keys.length === 0) return null;
-      for (const p of priorityLangs) {
-        const exact = keys.find(k => k.toLowerCase() === p) || keys.find(k => k.toLowerCase().startsWith(p + '-'));
-        if (exact) {
-          const track = pickFormat(mapObj[exact]);
-          if (track) return { code: exact, isAuto, track };
-        }
-      }
-      // Also match *-orig auto-captions (video's native language) or first available
-      const origKey = keys.find(k => k.endsWith('-orig')) || keys[0];
-      const fallbackTrack = pickFormat(mapObj[origKey]);
-      return fallbackTrack ? { code: origKey, isAuto, track: fallbackTrack } : null;
+    const isTranslatedUrl = url => Boolean(url && String(url).includes('tlang='));
+    const hasNativeTrack = tracks => tracks.some(t => t && t.url && !isTranslatedUrl(t.url));
+
+    const availableLanguages = [];
+    const seenLangCodes = new Set();
+    const pushLang = (code, tracks, isAuto) => {
+      if (!code || code === 'live_chat' || seenLangCodes.has(code) || !Array.isArray(tracks) || !tracks.length) return;
+      seenLangCodes.add(code);
+      availableLanguages.push({
+        code,
+        name: tracks[0].name || code,
+        auto: isAuto
+      });
     };
 
-    const chosen = pickFromMap(manual, false) || pickFromMap(auto, true);
-    return { chosen, availableLanguages: availableLanguages.slice(0, 12) };
+    // 1. Always surface manual subtitles & native (-orig / non-tlang) auto tracks first
+    for (const code of Object.keys(manual)) pushLang(code, manual[code], false);
+    for (const code of Object.keys(auto)) {
+      if (code.endsWith('-orig') || hasNativeTrack(auto[code] || [])) {
+        pushLang(code, auto[code], true);
+      }
+    }
+    for (const code of ['tr', 'en', 'de', 'fr', 'es', 'ar']) {
+      if (auto[code]) pushLang(code, auto[code], true);
+    }
+
+    const req = preferredLang ? String(preferredLang).trim().toLowerCase() : '';
+    const vLang = videoLang ? String(videoLang).trim().toLowerCase() : '';
+    const candidates = [];
+    const addedCandidateKeys = new Set();
+    const pushCandidate = (code, isAuto, tracks) => {
+      const track = pickFormat(tracks || []);
+      if (!track || !track.url) return;
+      const key = (isAuto ? 'a:' : 'm:') + code;
+      if (addedCandidateKeys.has(key)) return;
+      addedCandidateKeys.add(key);
+      candidates.push({ code, isAuto, track });
+    };
+
+    const matchKey = (keys, lang) =>
+      lang ? keys.find(k => k.toLowerCase() === lang) || keys.find(k => k.toLowerCase().startsWith(lang + '-')) : null;
+
+    const manualKeys = Object.keys(manual).filter(
+      k => k !== 'live_chat' && Array.isArray(manual[k]) && manual[k].length
+    );
+    const autoKeys = Object.keys(auto).filter(k => k !== 'live_chat' && Array.isArray(auto[k]) && auto[k].length);
+
+    // 2. Manual tracks in priority order
+    for (const p of [req, 'tr', vLang, 'en', 'en-US', 'en-GB']) {
+      const mk = matchKey(manualKeys, p);
+      if (mk) pushCandidate(mk, false, manual[mk]);
+    }
+    if (manualKeys.length > 0 && !req) {
+      pushCandidate(manualKeys[0], false, manual[manualKeys[0]]);
+    }
+
+    // 3. If explicit language requested in auto, add it (non-tlang checked below first if same)
+    const nativeAutoKeys = autoKeys.filter(k => k.endsWith('-orig') || hasNativeTrack(auto[k]));
+    if (req) {
+      const akNative = matchKey(nativeAutoKeys, req);
+      if (akNative) pushCandidate(akNative, true, auto[akNative]);
+    }
+
+    // 4. Native ASR tracks WITHOUT tlang= (prevents YouTube HTTP 429 rate-limit!)
+    for (const p of ['tr', vLang, 'en']) {
+      const nk = matchKey(nativeAutoKeys, p);
+      if (nk) pushCandidate(nk, true, auto[nk]);
+    }
+    for (const nk of nativeAutoKeys) {
+      pushCandidate(nk, true, auto[nk]);
+    }
+
+    // 5. Fallback translated auto track only if explicitly requested or zero native candidates exist
+    if (req) {
+      const akReq = matchKey(autoKeys, req);
+      if (akReq) pushCandidate(akReq, true, auto[akReq]);
+    } else if (candidates.length === 0) {
+      for (const p of ['tr', vLang, 'en']) {
+        const ak = matchKey(autoKeys, p);
+        if (ak) pushCandidate(ak, true, auto[ak]);
+      }
+    }
+
+    return {
+      chosen: candidates[0] || null,
+      candidates: candidates.slice(0, 4),
+      availableLanguages: availableLanguages.slice(0, 12)
+    };
   }
 
   router.get('/video-origin/:uuid', async (req, res) => {
@@ -3525,16 +3572,25 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
               if (picked.availableLanguages.length > 0) {
                 availableLanguages = picked.availableLanguages;
               }
-              if (picked.chosen && picked.chosen.track && picked.chosen.track.url) {
-                const subText = await fetchRemoteTextWithLimit(picked.chosen.track.url, 9000);
-                const ytCues = parseSubtitlePayload(subText);
-                if (ytCues.length > 0) {
-                  cues = ytCues;
-                  language = picked.chosen.code;
-                  languageName = (picked.chosen.track && picked.chosen.track.name) || picked.chosen.code;
-                  isAutoGenerated = picked.chosen.isAuto;
-                  source = picked.chosen.isAuto ? 'youtube-auto' : 'youtube-manual';
-                }
+              const candList = Array.isArray(picked.candidates)
+                ? picked.candidates
+                : picked.chosen
+                  ? [picked.chosen]
+                  : [];
+              for (const cand of candList) {
+                if (!cand || !cand.track || !cand.track.url) continue;
+                try {
+                  const subText = await fetchRemoteTextWithLimit(cand.track.url, 9000);
+                  const ytCues = parseSubtitlePayload(subText);
+                  if (ytCues.length > 0) {
+                    cues = ytCues;
+                    language = cand.code;
+                    languageName = (cand.track && cand.track.name) || cand.code;
+                    isAutoGenerated = cand.isAuto;
+                    source = cand.isAuto ? 'youtube-auto' : 'youtube-manual';
+                    break;
+                  }
+                } catch (subFetchErr) {}
               }
             }
           }
@@ -3559,7 +3615,8 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
         availableLanguages
       };
 
-      const hasContent = cues.length > 0 || chapters.length > 0;
+      const hasCues = cues.length > 0;
+      const hasContent = hasCues || (chapters.length > 0 && availableLanguages.length === 0);
       if (transcriptMemoryCache.size > 400) transcriptMemoryCache.clear();
       transcriptMemoryCache.set(cacheKey, {
         time: Date.now(),
@@ -3567,7 +3624,7 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
         payload
       });
 
-      if (hasContent) {
+      if (hasCues || (chapters.length > 0 && availableLanguages.length === 0)) {
         try {
           await fs.promises.mkdir(transcriptCacheDir, { recursive: true });
           await fs.promises.writeFile(diskCachePath, JSON.stringify(payload), 'utf8');
