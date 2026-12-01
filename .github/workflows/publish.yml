@@ -1,0 +1,56 @@
+name: Publish PeerTube Plugin to npm
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Syntax check main plugin entrypoint
+        run: node --check main.js
+
+      - name: Check npm version and publish if new
+        shell: bash
+        env:
+          NPM_TOKEN_SECRET: ${{ secrets.NPM_TOKEN }}
+        run: |
+          PKG_NAME=$(node -p "require('./package.json').name")
+          PKG_VER=$(node -p "require('./package.json').version")
+          PUBLISHED=$(npm view "${PKG_NAME}@${PKG_VER}" version 2>/dev/null || true)
+
+          if [ "$PUBLISHED" = "$PKG_VER" ]; then
+            echo "Version ${PKG_VER} of ${PKG_NAME} is already on npm. Skipping publish."
+            exit 0
+          fi
+
+          if [ -n "$NPM_TOKEN_SECRET" ]; then
+            npm config set //registry.npmjs.org/:_authToken="$NPM_TOKEN_SECRET"
+            npm publish --access public
+          else
+            # Clear placeholder token so npm Trusted Publishing (OIDC) can authenticate automatically
+            npm config delete //registry.npmjs.org/:_authToken || true
+            npm publish --provenance --access public
+          fi
