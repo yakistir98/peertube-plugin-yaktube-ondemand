@@ -1039,7 +1039,12 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
     const knownMusicArtists =
       /\b(tarkan|sezen\s*aksu|gülşen|gulsen|ebru\s*yaşar|ebru\s*yasar|derya\s*uluğ|derya\s*ulug|asil\s*gök|ferhat\s*göçer|ferhat\s*gocer|sertab\s*erener|candan\s*erçetin|bahadır\s*tatlıöz|reynmen|semicenk|burak\s*bulut|kurtuluş\s*kuş|tekir|mehmet\s*elmas|yıldırım\s*elmas|ahmet\s*kaya|ibrahim\s*tatlıses|müslüm\s*gürses|orhan\s*gencebay|barış\s*manço|cem\s*karaca|mabel\s*matiz|hadise|aleyna\s*tilki|simge|ziynet\s*sali|hande\s*yener|demet\s*akalı|mustafa\s*sandal|kenan\s*doğulu|yalın|teoman|duman|mor\s*ve\s*ötesi|manga|sagopa|ceza|ezhel|uzi|cakal|çakal|lvbel|blok3|poizi|wegh|dedublüman|melek\s*mosso|zeynep\s*bastık|melike\s*şahin|karsu|maya\s*perest|siyam|zeyd|gökhan\s*türkmen|emre\s*aydın|oğuzhan\s*koç|murat\s*boz|edis|buray|ilyas\s*yalçıntaş|tuğçe\s*kandemir|bilal\s*sonses|sancak|taladro|canfeza|no\.?\s*1|şehinşah|hidra|allame|contra|norm\s*ender|ben\s*fero|motive|ati242|girl\s*in\s*red|tate\s*mcrae|rose|giselle|sunghoon|serkan\s*nişancı|yiğit\s*mahzuni|afşin\s*akyol)\b/i;
 
-    if (cat === 1 || /[🎶🎵🎤🎧🎼]/.test(rawT) || musicPattern.test(combined) || knownMusicArtists.test(combined)) {
+    if (
+      cat === 1 ||
+      /(?:🎶|🎵|🎤|🎧|🎼)/u.test(rawT) ||
+      musicPattern.test(combined) ||
+      knownMusicArtists.test(combined)
+    ) {
       return { category: 1, bucket: 'music', keywords: ['muzik', 'müzik', 'music'] };
     }
 
@@ -2224,7 +2229,7 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
           ? `/lazy-static/thumbnails/${lv.thumbFilename}`
           : lvYtId
             ? `https://i.ytimg.com/vi/${lvYtId}/hqdefault.jpg`
-            : '/client/assets/images/default-thumbnail.jpg';
+            : '/client/assets/images/default-playlist.jpg';
 
         const candidateObj = {
           id: lvYtId || `local-${lv.uuid}`,
@@ -2236,7 +2241,7 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
           isDownloaded: true,
           isFederated: false,
           sourceType: sourceBucket,
-          reasonBadge: reasonBadge ? `✅ ${reasonBadge.replace(/^[🔥🎯📂]\s*/, '')}` : "✅ YakTube'da İzle",
+          reasonBadge: reasonBadge ? `✅ ${reasonBadge.replace(/^(?:🔥|🎯|📂|📺)\s*/u, '')}` : "✅ YakTube'da İzle",
           relevanceScore: finalScore,
           url: lv.importUrl || `/videos/watch/${lv.uuid}`,
           thumbnail: thumbUrl,
@@ -2359,7 +2364,7 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
 
             const thumbUrl = fv.thumbFilename
               ? `/lazy-static/thumbnails/${fv.thumbFilename}`
-              : '/client/assets/images/default-thumbnail.jpg';
+              : '/client/assets/images/default-playlist.jpg';
 
             scoredLocalItems.push({
               id: `fed-${fv.uuid}`,
@@ -3002,7 +3007,7 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
   const transcriptMemoryCache = new Map();
   const inFlightTranscriptRequests = new Map();
   const TRANSCRIPT_OK_TTL_MS = 12 * 60 * 60 * 1000;
-  const TRANSCRIPT_EMPTY_TTL_MS = 10 * 60 * 1000;
+  const TRANSCRIPT_EMPTY_TTL_MS = 45 * 1000;
 
   function resolveTranscriptStorageRoot() {
     try {
@@ -3422,20 +3427,25 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
       `${resolvedUuid.replace(/[^a-zA-Z0-9_-]/g, '_')}_${reqLang || 'auto'}.json`
     );
 
+    let staleDiskPayload = null;
     if (!forceRefresh && fs.existsSync(diskCachePath)) {
       try {
         const st = await fs.promises.stat(diskCachePath);
-        if (Date.now() - st.mtimeMs < 7 * 24 * 60 * 60 * 1000) {
-          const diskPayload = JSON.parse(await fs.promises.readFile(diskCachePath, 'utf8'));
-          if (diskPayload && diskPayload.ok) {
+        const diskPayload = JSON.parse(await fs.promises.readFile(diskCachePath, 'utf8'));
+        if (diskPayload && diskPayload.ok) {
+          const diskHasContent =
+            (diskPayload.cues && diskPayload.cues.length > 0) ||
+            (diskPayload.chapters && diskPayload.chapters.length > 0);
+          if (Date.now() - st.mtimeMs < 7 * 24 * 60 * 60 * 1000) {
             transcriptMemoryCache.set(cacheKey, {
               time: Date.now(),
-              hasContent:
-                (diskPayload.cues && diskPayload.cues.length > 0) ||
-                (diskPayload.chapters && diskPayload.chapters.length > 0),
+              hasContent: diskHasContent,
               payload: diskPayload
             });
             return res.json(diskPayload);
+          }
+          if (diskHasContent) {
+            staleDiskPayload = diskPayload;
           }
         }
       } catch (e) {}
@@ -3617,6 +3627,18 @@ async function register({ registerHook, getRouter, registerSetting, settingsMana
 
       const hasCues = cues.length > 0;
       const hasContent = hasCues || (chapters.length > 0 && availableLanguages.length === 0);
+      if (!hasCues && chapters.length === 0 && staleDiskPayload) {
+        const recoveredPayload = {
+          ...staleDiskPayload,
+          source: staleDiskPayload.source || 'disk-stale-fallback'
+        };
+        transcriptMemoryCache.set(cacheKey, {
+          time: Date.now(),
+          hasContent: true,
+          payload: recoveredPayload
+        });
+        return recoveredPayload;
+      }
       if (transcriptMemoryCache.size > 400) transcriptMemoryCache.clear();
       transcriptMemoryCache.set(cacheKey, {
         time: Date.now(),

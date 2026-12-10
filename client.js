@@ -2155,7 +2155,7 @@ try {
         durationFormatted: rawItem.durationFormatted || '',
         localUrl: rawItem.localUrl || '',
         url: rawItem.url || '',
-        thumbnail: rawItem.thumbnail || '/client/assets/images/default-thumbnail.jpg',
+        thumbnail: rawItem.thumbnail || '/client/assets/images/default-playlist.jpg',
         isLive: Boolean(rawItem.isLive)
       };
       if (!item.key) return false;
@@ -2258,8 +2258,8 @@ try {
               (idx + 1) +
               '</span>' +
               '<img src="' +
-              escapeHtml(q.thumbnail || '/client/assets/images/default-thumbnail.jpg') +
-              '" alt="" class="yaktube-queue-thumb" onerror="this.src=\'/client/assets/images/default-thumbnail.jpg\'" />' +
+              escapeHtml(q.thumbnail || '/client/assets/images/default-playlist.jpg') +
+              '" alt="" class="yaktube-queue-thumb" onerror="this.onerror=null;this.src=\'/client/assets/images/default-playlist.jpg\'" />' +
               '<div class="yaktube-queue-meta">' +
               '<div class="yaktube-queue-item-title">' +
               escapeHtml(q.title) +
@@ -5277,10 +5277,19 @@ try {
     }
 
     function injectSidebarCategoriesLink() {
-      if (document.getElementById('yaktube-sidebar-categories-link')) return;
-
-      var menuContainer = document.querySelector('my-menu .quick-access, my-menu ul, .main-menu ul');
+      var existingCat = document.getElementById('yaktube-sidebar-categories-link');
+      var menuContainer = document.querySelector(
+        'my-menu .about-top ul, my-menu .quick-access, my-menu ul, .main-menu ul'
+      );
       if (!menuContainer) return;
+
+      if (existingCat) {
+        if (!menuContainer.contains(existingCat)) {
+          var existingLi = existingCat.closest('li') || existingCat;
+          menuContainer.appendChild(existingLi);
+        }
+        return;
+      }
 
       var li = document.createElement('li');
       li.className = 'menu-item yaktube-menu-categories-item';
@@ -5289,10 +5298,11 @@ try {
       link.id = 'yaktube-sidebar-categories-link';
       link.href = '#yaktube-category-chips-bar';
       link.className = 'menu-link item-link yaktube-menu-categories-link';
+      link.title = 'Kategorilere atla';
       link.setAttribute('role', 'button');
       link.setAttribute('aria-label', 'Video kategorilerine atla');
       link.innerHTML =
-        '<span aria-hidden="true" style="font-size: 16px; margin-right: 8px;">🏷️</span> <span>Kategorilere atla</span>';
+        '<span class="yaktube-cat-icon" aria-hidden="true">🏷️</span><span class="yaktube-cat-label">Kategorilere atla</span>';
 
       link.addEventListener('click', function (e) {
         e.preventDefault();
@@ -6015,7 +6025,7 @@ try {
                 lItem.thumbnailPath ||
                 (lItem.thumbnails && lItem.thumbnails[0]
                   ? lItem.thumbnails[0].fileUrl
-                  : '/client/assets/images/default-thumbnail.jpg');
+                  : '/client/assets/images/default-playlist.jpg');
               var lDuration = formatClockTime(lItem.duration);
               var lChannel =
                 (lItem.channel && (lItem.channel.displayName || lItem.channel.name)) ||
@@ -6044,7 +6054,7 @@ try {
                 escapeHtml(lThumb) +
                 '" alt="' +
                 escapeHtml(lItem.name) +
-                '" loading="lazy" onerror="this.src=\'/client/assets/images/default-thumbnail.jpg\'" />' +
+                '" loading="lazy" onerror="this.onerror=null;this.src=\'/client/assets/images/default-playlist.jpg\'" />' +
                 '<span class="yaktube-duration-badge" aria-label="Süre">' +
                 escapeHtml(lDuration) +
                 '</span>' +
@@ -7787,10 +7797,10 @@ try {
           '">' +
           '<div class="yaktube-thumb-wrap">' +
           '<img class="yaktube-thumb-img" src="' +
-          escapeHtml(item.thumbnail || '/client/assets/images/default-thumbnail.jpg') +
+          escapeHtml(item.thumbnail || '/client/assets/images/default-playlist.jpg') +
           '" alt="' +
           safeTitleAttr +
-          '" loading="lazy" onerror="this.src=\'/client/assets/images/default-thumbnail.jpg\'" />' +
+          '" loading="lazy" onerror="this.onerror=null;this.src=\'/client/assets/images/default-playlist.jpg\'" />' +
           '<span class="yaktube-duration-badge" aria-label="Süre">' +
           escapeHtml(item.durationFormatted || '') +
           '</span>' +
@@ -8250,7 +8260,7 @@ try {
       var safeTitle = escapeHtml(nextItem.title || 'İlgili Video');
       var safeChannel = escapeHtml(nextItem.channel || getInstanceName());
       var safeBadge = escapeHtml(nextItem.reasonBadge || '🔥 Benzer İçerik');
-      var safeThumb = escapeHtml(nextItem.thumbnail || '/client/assets/images/default-thumbnail.jpg');
+      var safeThumb = escapeHtml(nextItem.thumbnail || '/client/assets/images/default-playlist.jpg');
 
       var secondsLeft = 6;
 
@@ -8258,7 +8268,7 @@ try {
         '<div style="display:flex; align-items:center; gap:14px; min-width:240px; flex:1;">' +
         '<img src="' +
         safeThumb +
-        '" alt="" style="width:96px; height:56px; object-fit:cover; border-radius:8px; flex-shrink:0; border:1px solid rgba(255,255,255,0.15);" onerror="this.src=\'/client/assets/images/default-thumbnail.jpg\'" />' +
+        '" alt="" style="width:96px; height:56px; object-fit:cover; border-radius:8px; flex-shrink:0; border:1px solid rgba(255,255,255,0.15);" onerror="this.onerror=null;this.src=\'/client/assets/images/default-playlist.jpg\'" />' +
         '<div style="min-width:0;">' +
         '<div style="display:flex; align-items:center; gap:8px; margin-bottom:4px; flex-wrap:wrap;">' +
         '<span style="background:#ff8f37; color:#000; font-size:11px; font-weight:800; padding:2px 8px; border-radius:6px;">⏭️ SIRADAKİ İLK ÖNERİ</span>' +
@@ -8926,22 +8936,40 @@ try {
         return;
       }
 
-      if (document.getElementById('yaktube-sidebar-apk-link')) return;
-
-      var menuContainer = document.querySelector('my-menu, .menu, .main-menu, .nav-list');
+      var menuContainer = document.querySelector(
+        'my-menu .main-menu-scrollbar .main-menu, my-menu .main-menu, .menu-container .main-menu, .menu, .main-menu, .nav-list'
+      );
       if (!menuContainer) return;
+
+      var existingLink = document.getElementById('yaktube-sidebar-apk-link');
+      if (existingLink) {
+        if (!menuContainer.contains(existingLink)) {
+          var existingAbout = menuContainer.querySelector('.about:not(.about-top)');
+          if (existingAbout) {
+            menuContainer.insertBefore(existingLink, existingAbout);
+          } else {
+            menuContainer.appendChild(existingLink);
+          }
+        }
+        return;
+      }
 
       var sidebarLink = document.createElement('a');
       sidebarLink.id = 'yaktube-sidebar-apk-link';
       sidebarLink.href = '/yaktube.apk';
-      sidebarLink.className = 'menu-link item-link';
+      sidebarLink.className = 'menu-link item-link yaktube-sidebar-apk-link';
+      sidebarLink.title = 'YakTube Android Uygulamasını İndir (4.5 MB)';
       sidebarLink.setAttribute('download', 'YakTube.apk');
       sidebarLink.setAttribute('aria-label', 'YakTube Android Uygulamasını İndir (4.5 MB)');
-      sidebarLink.style.cssText =
-        'display: flex; align-items: center; gap: 10px; padding: 10px 16px; margin: 8px 12px; background: rgba(255, 143, 55, 0.1); color: #ff8f37; border: 1px solid rgba(255, 143, 55, 0.3); border-radius: 8px; font-weight: 700; font-size: 13px; text-decoration: none;';
-      sidebarLink.innerHTML = '<span>🤖</span> <span>YakTube Android APK (4.5 MB)</span>';
+      sidebarLink.innerHTML =
+        '<span class="yaktube-apk-icon" aria-hidden="true">🤖</span><span class="yaktube-apk-label">YakTube Android APK (4.5 MB)</span>';
 
-      menuContainer.appendChild(sidebarLink);
+      var aboutFooter = menuContainer.querySelector('.about:not(.about-top)');
+      if (aboutFooter) {
+        menuContainer.insertBefore(sidebarLink, aboutFooter);
+      } else {
+        menuContainer.appendChild(sidebarLink);
+      }
     }
 
     // 9. Background Play (Screen-Off / Minimize) & MediaSession Lock-Screen Controls
@@ -9210,8 +9238,35 @@ try {
       var chEl = document.querySelector('.video-info-channel-name, .channel-name, .actor-name');
       var channel = (chEl && chEl.textContent.trim()) || getInstanceName();
 
-      var thumbMeta = document.querySelector('meta[property="og:image"]');
-      var thumbnail = video.poster || (thumbMeta && thumbMeta.content) || '/client/assets/images/default-thumbnail.jpg';
+      function resolveCurrentWatchThumbnail() {
+        if (video && video.poster && video.poster.indexOf('logo.svg') === -1) {
+          return video.poster;
+        }
+        var posterImg = document.querySelector('.vjs-poster img');
+        if (posterImg && posterImg.src && posterImg.src.indexOf('logo.svg') === -1) {
+          return posterImg.src;
+        }
+        var posterEl = document.querySelector('.vjs-poster');
+        if (posterEl) {
+          try {
+            var bgImg = window.getComputedStyle(posterEl).backgroundImage || '';
+            var bgMatch = bgImg.match(/url\(["']?([^"')]+)["']?\)/i);
+            if (bgMatch && bgMatch[1] && bgMatch[1].indexOf('logo.svg') === -1) {
+              return bgMatch[1];
+            }
+          } catch (e) {}
+        }
+        var ogMetas = document.querySelectorAll('meta[property="og:image"]');
+        for (var i = ogMetas.length - 1; i >= 0; i--) {
+          var content = ogMetas[i] && ogMetas[i].content;
+          if (content && content.indexOf('logo.svg') === -1) {
+            return content;
+          }
+        }
+        return '/client/assets/images/default-playlist.jpg';
+      }
+
+      var thumbnail = resolveCurrentWatchThumbnail();
 
       var entry = {
         slug: slug,
@@ -9246,6 +9301,57 @@ try {
         p.indexOf('/videos/recently-added') === 0 ||
         p.indexOf('/videos/local') === 0
       );
+    }
+
+    var cwThumbBackfilledSlugs = {};
+
+    function sanitizeContinueThumb(thumbUrl) {
+      if (!thumbUrl || thumbUrl.indexOf('default-thumbnail.jpg') !== -1 || thumbUrl.indexOf('logo.svg') !== -1) {
+        return '/client/assets/images/default-playlist.jpg';
+      }
+      return thumbUrl;
+    }
+
+    function backfillContinueWatchingThumbs(visibleItems) {
+      if (!Array.isArray(visibleItems) || !visibleItems.length) return;
+      visibleItems.forEach(function (it) {
+        if (!it || !it.slug || cwThumbBackfilledSlugs[it.slug]) return;
+        var curThumb = String(it.thumbnail || '');
+        if (
+          curThumb &&
+          curThumb.indexOf('default-thumbnail.jpg') === -1 &&
+          curThumb.indexOf('default-playlist.jpg') === -1 &&
+          curThumb.indexOf('logo.svg') === -1
+        ) {
+          return;
+        }
+        cwThumbBackfilledSlugs[it.slug] = true;
+        fetch('/api/v1/videos/' + encodeURIComponent(it.slug))
+          .then(function (r) {
+            return r.ok ? r.json() : null;
+          })
+          .then(function (meta) {
+            var realThumb = meta && (meta.thumbnailPath || meta.previewPath);
+            if (!realThumb) return;
+            var latestList = loadContinueWatchingList();
+            var updated = false;
+            for (var j = 0; j < latestList.length; j++) {
+              if (latestList[j].slug === it.slug && latestList[j].thumbnail !== realThumb) {
+                latestList[j].thumbnail = realThumb;
+                updated = true;
+              }
+            }
+            if (updated) {
+              saveContinueWatchingList(latestList);
+              var shelfEl = document.getElementById('yaktube-continue-watching-shelf');
+              if (shelfEl) {
+                shelfEl.removeAttribute('data-render-sig');
+                injectContinueWatchingShelf();
+              }
+            }
+          })
+          .catch(function () {});
+      });
     }
 
     function injectContinueWatchingShelf() {
@@ -9306,6 +9412,7 @@ try {
         .map(function (it) {
           var resumeUrl = it.url + '?start=' + it.startTime + 's';
           var remaining = Math.max(0, (it.duration || 0) - (it.startTime || 0));
+          var safeCwThumb = sanitizeContinueThumb(it.thumbnail);
           return (
             '<article class="yaktube-continue-card" aria-label="' +
             escapeHtml(it.title + ', kalan süre ' + formatClockShort(remaining)) +
@@ -9314,8 +9421,8 @@ try {
             escapeHtml(resumeUrl) +
             '" class="yaktube-continue-thumb-link">' +
             '<img src="' +
-            escapeHtml(it.thumbnail || '/client/assets/images/default-thumbnail.jpg') +
-            '" alt="" loading="lazy" onerror="this.src=\'/client/assets/images/default-thumbnail.jpg\'" />' +
+            escapeHtml(safeCwThumb) +
+            '" alt="" loading="lazy" onerror="this.onerror=null;this.src=\'/client/assets/images/default-playlist.jpg\'" />' +
             '<span class="yaktube-continue-badge">⏯️ ' +
             escapeHtml(formatClockShort(it.startTime)) +
             ' / ' +
@@ -9363,6 +9470,8 @@ try {
         '<div class="yaktube-continue-grid">' +
         cardsHtml +
         '</div>';
+
+      backfillContinueWatchingThumbs(visibleItems);
 
       var clearAllBtn = shelf.querySelector('#yaktube-cw-clear-all');
       if (clearAllBtn) {
