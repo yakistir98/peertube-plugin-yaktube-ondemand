@@ -9231,12 +9231,36 @@ try {
 
       if (cur < 5) return;
 
-      var titleEl = document.querySelector('h1.video-title, my-video-watch h1, .video-name, .title');
-      var title = (titleEl && titleEl.textContent.trim()) || document.title.replace(/\s*[-|]\s*YakTube.*$/i, '').trim();
-      if (!title) title = 'YakTube Videosu';
+      var titleEl =
+        document.querySelector('my-video-watch h1.video-name') ||
+        document.querySelector('.video-info h1.video-name') ||
+        document.querySelector('h1.video-name') ||
+        document.querySelector('my-video-watch .video-info h1') ||
+        document.querySelector('.video-watch-heading h1');
+      var domTitle = titleEl ? (titleEl.textContent || titleEl.innerText || '').trim() : '';
+      var docTitle = (document.title || '').replace(/\s*[-|–—]\s*YakTube.*$/i, '').trim();
+      var existingEntry = list.find(function (x) {
+        return x && x.slug === slug;
+      });
+      var title = '';
+      if (!isInvalidWatchPageTitle(domTitle)) {
+        title = domTitle;
+      } else if (!isInvalidWatchPageTitle(docTitle)) {
+        title = docTitle;
+      } else if (existingEntry && !isInvalidContinueWatchingTitle(existingEntry.title)) {
+        title = existingEntry.title;
+      } else {
+        title = 'YakTube Videosu';
+      }
 
-      var chEl = document.querySelector('.video-info-channel-name, .channel-name, .actor-name');
-      var channel = (chEl && chEl.textContent.trim()) || getInstanceName();
+      var chEl = document.querySelector(
+        'my-video-watch .video-info-channel-name, .video-info .video-channel-name, .video-info-channel-name, .channel-name'
+      );
+      var domChannel = chEl ? (chEl.textContent || '').trim() : '';
+      var channel =
+        domChannel && !isInvalidWatchPageTitle(domChannel)
+          ? domChannel
+          : (existingEntry && existingEntry.channel) || getInstanceName();
 
       function resolveCurrentWatchThumbnail() {
         if (video && video.poster && video.poster.indexOf('logo.svg') === -1) {
@@ -9303,7 +9327,12 @@ try {
       );
     }
 
-    var cwThumbBackfilledSlugs = {};
+    var cwMetaBackfilledSlugs = {};
+
+    function isInvalidContinueWatchingTitle(rawTitle) {
+      if (isInvalidWatchPageTitle(rawTitle)) return true;
+      return /^yaktube\s+videosu$/i.test(String(rawTitle || '').trim());
+    }
 
     function sanitizeContinueThumb(thumbUrl) {
       if (!thumbUrl || thumbUrl.indexOf('default-thumbnail.jpg') !== -1 || thumbUrl.indexOf('logo.svg') !== -1) {
@@ -9312,32 +9341,50 @@ try {
       return thumbUrl;
     }
 
-    function backfillContinueWatchingThumbs(visibleItems) {
+    function backfillContinueWatchingMeta(visibleItems) {
       if (!Array.isArray(visibleItems) || !visibleItems.length) return;
       visibleItems.forEach(function (it) {
-        if (!it || !it.slug || cwThumbBackfilledSlugs[it.slug]) return;
+        if (!it || !it.slug || cwMetaBackfilledSlugs[it.slug]) return;
         var curThumb = String(it.thumbnail || '');
-        if (
-          curThumb &&
-          curThumb.indexOf('default-thumbnail.jpg') === -1 &&
-          curThumb.indexOf('default-playlist.jpg') === -1 &&
-          curThumb.indexOf('logo.svg') === -1
-        ) {
+        var needsThumb =
+          !curThumb ||
+          curThumb.indexOf('default-thumbnail.jpg') !== -1 ||
+          curThumb.indexOf('default-playlist.jpg') !== -1 ||
+          curThumb.indexOf('logo.svg') !== -1;
+        var needsTitle = isInvalidContinueWatchingTitle(it.title);
+        if (!needsThumb && !needsTitle) {
           return;
         }
-        cwThumbBackfilledSlugs[it.slug] = true;
+        cwMetaBackfilledSlugs[it.slug] = true;
         fetch('/api/v1/videos/' + encodeURIComponent(it.slug))
           .then(function (r) {
             return r.ok ? r.json() : null;
           })
           .then(function (meta) {
-            var realThumb = meta && (meta.thumbnailPath || meta.previewPath);
-            if (!realThumb) return;
+            if (!meta) return;
+            var realThumb = meta.thumbnailPath || meta.previewPath;
+            var realTitle = meta.name ? String(meta.name).trim() : '';
+            var realChannel =
+              meta.channel && (meta.channel.displayName || meta.channel.name)
+                ? String(meta.channel.displayName || meta.channel.name).trim()
+                : '';
             var latestList = loadContinueWatchingList();
             var updated = false;
             for (var j = 0; j < latestList.length; j++) {
-              if (latestList[j].slug === it.slug && latestList[j].thumbnail !== realThumb) {
+              if (latestList[j].slug !== it.slug) continue;
+              if (realThumb && needsThumb && latestList[j].thumbnail !== realThumb) {
                 latestList[j].thumbnail = realThumb;
+                updated = true;
+              }
+              if (realTitle && !isInvalidContinueWatchingTitle(realTitle) && latestList[j].title !== realTitle) {
+                latestList[j].title = realTitle;
+                updated = true;
+              }
+              if (
+                realChannel &&
+                (!latestList[j].channel || latestList[j].channel === getInstanceName() || isInvalidWatchPageTitle(latestList[j].channel))
+              ) {
+                latestList[j].channel = realChannel;
                 updated = true;
               }
             }
@@ -9377,7 +9424,7 @@ try {
       var sig = items
         .slice(0, 6)
         .map(function (it) {
-          return it.slug + ':' + it.startTime;
+          return it.slug + ':' + it.startTime + ':' + (it.title || '');
         })
         .join('|');
 
@@ -9413,13 +9460,14 @@ try {
           var resumeUrl = it.url + '?start=' + it.startTime + 's';
           var remaining = Math.max(0, (it.duration || 0) - (it.startTime || 0));
           var safeCwThumb = sanitizeContinueThumb(it.thumbnail);
+          var displayTitle = isInvalidContinueWatchingTitle(it.title) ? 'Video Yükleniyor...' : it.title;
           return (
             '<article class="yaktube-continue-card" aria-label="' +
-            escapeHtml(it.title + ', kalan süre ' + formatClockShort(remaining)) +
+            escapeHtml(displayTitle + ', kalan süre ' + formatTime(remaining)) +
             '">' +
             '<a href="' +
             escapeHtml(resumeUrl) +
-            '" class="yaktube-continue-thumb-link">' +
+            '" class="yaktube-continue-thumb-link" aria-hidden="true" tabindex="-1">' +
             '<img src="' +
             escapeHtml(safeCwThumb) +
             '" alt="" loading="lazy" onerror="this.onerror=null;this.src=\'/client/assets/images/default-playlist.jpg\'" />' +
@@ -9436,7 +9484,7 @@ try {
             '<a href="' +
             escapeHtml(resumeUrl) +
             '" class="yaktube-continue-title">' +
-            escapeHtml(it.title) +
+            escapeHtml(displayTitle) +
             '</a>' +
             '<div class="yaktube-continue-sub">' +
             escapeHtml(it.channel || getInstanceName()) +
@@ -9444,16 +9492,20 @@ try {
             '<div class="yaktube-continue-actions">' +
             '<a href="' +
             escapeHtml(resumeUrl) +
-            '" class="yaktube-continue-resume-btn">▶️ Devam Et</a>' +
+            '" class="yaktube-continue-resume-btn" aria-label="' +
+            escapeHtml(
+              displayTitle + ' videosuna kaldığın yerden devam et, kalınan süre ' + formatTime(it.startTime)
+            ) +
+            '"><span aria-hidden="true">▶️</span> Devam Et</a>' +
             '<button type="button" class="yaktube-queue-add-btn yaktube-cw-queue-btn" data-slug="' +
             escapeHtml(it.slug) +
             '" title="Sıraya Ekle" aria-label="' +
-            escapeHtml(it.title) +
+            escapeHtml(displayTitle) +
             ' videosunu sıraya ekle">➕</button>' +
             '<button type="button" class="yaktube-cw-remove-btn" data-slug="' +
             escapeHtml(it.slug) +
             '" title="Geçmişten Kaldır" aria-label="' +
-            escapeHtml(it.title) +
+            escapeHtml(displayTitle) +
             ' kaydını kaldır">✕</button>' +
             '</div>' +
             '</div>' +
@@ -9471,7 +9523,7 @@ try {
         cardsHtml +
         '</div>';
 
-      backfillContinueWatchingThumbs(visibleItems);
+      backfillContinueWatchingMeta(visibleItems);
 
       var clearAllBtn = shelf.querySelector('#yaktube-cw-clear-all');
       if (clearAllBtn) {
